@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -104,7 +105,12 @@ double Knobs::k_r(double v, double A, double eta) const
 
 double Knobs::k_e(double v, double A, double eta, bool wall) const
 {
-    if (wall && ke_wall_set) return knob_curve(ke_wall_0, ke_wall_1, eta * A * v, *this) * coast_scale;
+    if (wall && ke_wall_set) {
+        double Q = eta * A * v;
+        if (ke_wall_q_min > 0.) Q = std::max(Q, ke_wall_q_min);
+        if (ke_wall_q_max > 0.) Q = std::min(Q, ke_wall_q_max);
+        return knob_curve(ke_wall_0, ke_wall_1, Q, *this) * coast_scale;
+    }
     return knob_curve(ke_0, ke_1, eta * A * v, *this) * coast_scale;
 }
 
@@ -287,6 +293,10 @@ LawParams LawParams::from_json_text(const std::string &text, const std::string &
             throw Slic3r::RuntimeError("Pellet screw law: \"knobs.ke_wall_0\" and \"knobs.ke_wall_1\" must be given together in " + path);
         if (f0) { k.ke_wall_0 = w0; k.ke_wall_1 = w1; }
         k.ke_wall_set = f0;
+        k.ke_wall_q_min = opt_num(kn, "knobs", "ke_wall_q_min", 0., nullptr, path);
+        k.ke_wall_q_max = opt_num(kn, "knobs", "ke_wall_q_max", 0., nullptr, path);
+        if (k.ke_wall_q_min < 0. || k.ke_wall_q_max < 0. || (k.ke_wall_q_min > 0. && k.ke_wall_q_max > 0. && k.ke_wall_q_min > k.ke_wall_q_max))
+            throw Slic3r::RuntimeError("Pellet screw law: \"knobs.ke_wall_q_min / ke_wall_q_max\" must be >= 0 (0 = off) and min <= max in " + path);
     }
 
     // ---- short runs
@@ -301,15 +311,38 @@ LawParams LawParams::from_json_text(const std::string &text, const std::string &
         lp.short_runs.k_r_trunc = opt_num(sr, "short_runs", "k_r_trunc", -1., nullptr, path);
     }
 
-    // ---- stop (optional section)
+    // ---- stop (optional section, with optional per-object overrides)
+    auto stop_keys = [](StopParams &st) {
+        return std::vector<std::pair<const char *, double *>> {
+            { "reverse_mm3", &st.reverse_mm3 }, { "reverse_time_s", &st.reverse_time_s }, { "exit_mm", &st.exit_mm },
+            { "exit_hop_mm", &st.exit_hop_mm }, { "exit_speed_mm_s", &st.exit_speed_mm_s }, { "strappo_deg", &st.strappo_deg },
+            { "strappo_press_mm", &st.strappo_press_mm }, { "strappo_y_sep_mm", &st.strappo_y_sep_mm },
+            { "strappo_y_max_mm", &st.strappo_y_max_mm }, { "strappo_flat_mm", &st.strappo_flat_mm },
+            { "strappo_speed_mm_s", &st.strappo_speed_mm_s }, { "strappo_chord_mm", &st.strappo_chord_mm },
+            { "strappo_lift_speed_mm_s", &st.strappo_lift_speed_mm_s }, { "strappo_helix_r_max_mm", &st.strappo_helix_r_max_mm },
+            { "strappo_face_r_mm", &st.strappo_face_r_mm }, { "strappo_min_radius_mm", &st.strappo_min_radius_mm },
+            { "strappo_loop_close_mm", &st.strappo_loop_close_mm }, { "strappo_v_sep_min_mm_s", &st.strappo_v_sep_min_mm_s },
+            { "strappo_lift_at_sep", &st.strappo_lift_at_sep }, { "strappo_lift_t_s", &st.strappo_lift_t_s },
+            { "strappo_lift_vz_mm_s", &st.strappo_lift_vz_mm_s }, { "strappo_reverse_mm3", &st.strappo_reverse_mm3 },
+            { "strappo_lift_vertical", &st.strappo_lift_vertical }, { "ease_t_s", &st.ease_t_s }, { "ease_vz_mm_s", &st.ease_vz_mm_s },
+            { "ease_piece_s", &st.ease_piece_s } };
+    };
     if (auto it = j.find("stop"); it != j.end()) {
         if (!it->is_object())
             throw Slic3r::RuntimeError("Pellet screw law: section \"stop\" is not an object in " + path);
-        lp.stop.reverse_mm3    = opt_num(*it, "stop", "reverse_mm3", lp.stop.reverse_mm3, nullptr, path);
-        lp.stop.reverse_time_s = opt_num(*it, "stop", "reverse_time_s", lp.stop.reverse_time_s, nullptr, path);
-        lp.stop.exit_mm         = opt_num(*it, "stop", "exit_mm", lp.stop.exit_mm, nullptr, path);
-        lp.stop.exit_hop_mm     = opt_num(*it, "stop", "exit_hop_mm", lp.stop.exit_hop_mm, nullptr, path);
-        lp.stop.exit_speed_mm_s = opt_num(*it, "stop", "exit_speed_mm_s", lp.stop.exit_speed_mm_s, nullptr, path);
+        for (auto &kv : stop_keys(lp.stop)) *kv.second = opt_num(*it, "stop", kv.first, *kv.second, nullptr, path);
+        if (auto ov = it->find("object_overrides"); ov != it->end()) {
+            if (!ov->is_object())
+                throw Slic3r::RuntimeError("Pellet screw law: \"stop.object_overrides\" is not an object in " + path);
+            for (auto o = ov->begin(); o != ov->end(); ++o) {
+                if (!o->is_object() || o.key().empty())
+                    throw Slic3r::RuntimeError("Pellet screw law: \"stop.object_overrides." + o.key() + "\" is not an object in " + path);
+                StopParams st = lp.stop;
+                const std::string sec = "stop.object_overrides." + o.key();
+                for (auto &kv : stop_keys(st)) *kv.second = opt_num(*o, sec.c_str(), kv.first, *kv.second, nullptr, path);
+                lp.stop_by_object.emplace_back(o.key(), st);
+            }
+        }
     }
 
     // ---- sanity
@@ -332,9 +365,36 @@ LawParams LawParams::from_json_text(const std::string &text, const std::string &
     require(c.end_coarse_v >= 0. && (c.end_coarse_v == 0. || c.end_seg_min >= mp.l_stand),
             "coef.end_coarse_v / end_seg_min (end_seg_min >= machine.l_stand when end_coarse_v > 0)", path);
     require(k.q_ref > 0. && k.clamp_min > 0. && k.clamp_min <= k.clamp_max, "knobs.q_ref / clamp_min / clamp_max", path);
-    require(lp.stop.reverse_mm3 >= 0. && lp.stop.reverse_time_s > 0., "stop.reverse_mm3 / reverse_time_s", path);
-    require(lp.stop.exit_mm >= 0. && lp.stop.exit_hop_mm >= 0. && lp.stop.exit_speed_mm_s > 0.,
-            "stop.exit_mm / exit_hop_mm (>= 0) / exit_speed_mm_s (> 0)", path);
+    std::vector<const StopParams *> stops { &lp.stop };
+    for (const auto &so : lp.stop_by_object) stops.push_back(&so.second);
+    for (const StopParams *pst : stops) {
+        const StopParams &st = *pst;
+        require(st.reverse_mm3 >= 0. && st.reverse_time_s > 0., "stop.reverse_mm3 / reverse_time_s", path);
+        require(st.strappo_reverse_mm3 >= 0. && st.strappo_reverse_mm3 <= mp.max_extrude_only_e,
+                "stop.strappo_reverse_mm3 (0 = off, <= machine.max_extrude_only_e)", path);
+        require(st.strappo_lift_at_sep == 0. || st.strappo_lift_at_sep == 1., "stop.strappo_lift_at_sep (0 / 1)", path);
+        require((st.strappo_lift_vertical == 0. || st.strappo_lift_vertical == 1.) &&
+                    !(st.strappo_lift_vertical > 0. && st.strappo_lift_at_sep > 0.),
+                "stop.strappo_lift_vertical (0 / 1, not with strappo_lift_at_sep)", path);
+        {
+            const double T = st.strappo_lift_t_s > 0. ? st.strappo_lift_t_s : st.ease_t_s;
+            const double V = st.strappo_lift_vz_mm_s > 0. ? st.strappo_lift_vz_mm_s : st.ease_vz_mm_s;
+            const bool own = st.strappo_lift_t_s > 0. || st.strappo_lift_vz_mm_s > 0.;   // the checks of the lift's own ramp
+            require((st.strappo_lift_t_s == 0. || st.strappo_lift_t_s >= 0.02) && st.strappo_lift_vz_mm_s >= 0. &&
+                        (!own || (V <= mp.z_max_v + 1e-9 && M_PI * V / (2. * T) <= mp.z_max_a * 1.001 && st.ease_piece_s <= T)),
+                    "stop.strappo_lift_t_s (0 or >= 0.02) / strappo_lift_vz_mm_s (<= machine.z_max_v; Hann peak pi V / 2T <= "
+                    "machine.z_max_a; ease_piece_s <= the lift ramp)", path);
+        }
+        require(st.exit_mm >= 0. && st.exit_hop_mm >= 0. && st.exit_speed_mm_s > 0.,
+                "stop.exit_mm / exit_hop_mm (>= 0) / exit_speed_mm_s (> 0)", path);
+        require(st.strappo_deg >= 0. && st.strappo_deg < 60., "stop.strappo_deg (0 = off, < 60)", path);
+        require(st.strappo_press_mm >= 0. && st.strappo_press_mm <= 0.3 && st.strappo_y_sep_mm >= 0. && st.strappo_y_max_mm > 0. &&
+                st.strappo_flat_mm >= 0. && st.strappo_speed_mm_s > 0. && st.strappo_lift_speed_mm_s >= 0. && st.strappo_helix_r_max_mm >= 0. && st.strappo_chord_mm > 0. && st.strappo_face_r_mm >= 0. &&
+                st.strappo_min_radius_mm >= 0. && st.strappo_loop_close_mm > 0. && st.strappo_v_sep_min_mm_s >= 0.,
+                "stop.strappo_* (press 0..0.3, y_sep >= 0, y_max / speed / chord / loop_close > 0, flat / face_r / min_radius / v_sep_min >= 0)", path);
+        require(st.ease_t_s >= 0.02 && st.ease_vz_mm_s > 0. && st.ease_vz_mm_s <= lp.mach.z_max_v && st.ease_piece_s > 0.001 &&
+                st.ease_piece_s <= st.ease_t_s, "stop.ease_t_s (>= 0.02) / ease_vz_mm_s (0..machine.z_max_v) / ease_piece_s", path);
+    }
     return lp;
 }
 
@@ -543,10 +603,15 @@ std::vector<Segment> design_restart(double v, double A, double G1, double D2, co
     const double tau2 = lp.model.tau2;
     std::vector<Segment> segs;
 
-    // anchor: law_tuned max(0, formula); law_general (law_low 'cap') min(formula, anchor_cap_A A, f G1), <= anchor_max_cmd eta
+    // anchor: law_tuned max(0, formula); law_general (law_low 'cap') min(formula, anchor_cap_A A, f G1), <= anchor_max_cmd eta;
+    // the filament Anchor replaces the formula and its A cap (1.5 mm nozzle, 2026-11-10: the formula, fitted on the 3 mm
+    // nozzle, gives < 2 mm3 and the first ~3 mm after every restart stay empty), still within f G1 and the extrude-only limit
     double x_s = std::max(0.0, prm.x_s);
     const char *x_s_by = "formula";
-    if (co.anchor_cap_A > 0.) {
+    if (lp.knobs.anchor > 0.) {
+        x_s = lp.knobs.anchor; x_s_by = "knob";
+        if (prm.f * G1 < x_s) { x_s = prm.f * G1; x_s_by = "fG1"; }
+    } else if (co.anchor_cap_A > 0.) {
         if (co.anchor_cap_A * A < x_s) { x_s = co.anchor_cap_A * A; x_s_by = "cap_A"; }
         if (prm.f * G1 < x_s)          { x_s = prm.f * G1;          x_s_by = "fG1"; }
     }
@@ -575,6 +640,9 @@ std::vector<Segment> design_restart(double v, double A, double G1, double D2, co
     const double La = std::max(0.0, (v * v - v_c * v_c) / (2 * a2)), Lr = std::max(La, L_b);
     const int    n  = std::max(1, int(std::ceil(Lr / 0.25)));
     const double dl = Lr / n;
+    // acc: a pure feedrate ramp (vk follows a2), the ACCEL is never lowered (2026-11-08): a lowered ACCEL also lowers
+    // Klipper's centripetal junction speed at every curve vertex (~46 mm/s with 0.25 mm pieces at a2 210), the
+    // ramp lasting up to ~5x its design time at 200 mm/s on a D150 loop
     struct Rel { double L, e, vk; };
     std::vector<Rel> rel;
     double prev = eB.back();
@@ -615,7 +683,7 @@ std::vector<Segment> design_restart(double v, double A, double G1, double D2, co
     const double L_c = e_c > A ? std::max(0.0, (X - extra_B - extra_rel) / ((e_c - A) * eta)) : 0.0;
     if (L_c >= L_STAND) segs.push_back({ L_c, e_c * L_c, L_c / v_c, SegKind::Creep, PRINT_ACC });
     for (double e : eB) segs.push_back({ LB / nB, e * LB / nB, LB / nB / v_c, SegKind::Down, PRINT_ACC });
-    for (const Rel &r : rel) segs.push_back({ r.L, r.e * r.L, r.L / r.vk, SegKind::Acc, a2 });
+    for (const Rel &r : rel) segs.push_back({ r.L, r.e * r.L, r.L / r.vk, SegKind::Acc, PRINT_ACC });
 
     const double g = tail ? prm.g : 0.0;
     if (g * D2 > 0.5) {
@@ -772,6 +840,11 @@ PlannedRun plan_run(double v, double A, double L, double G1, double D2, const La
         pr.plan    = RunPlan::FastEndTrunc;
         pr.restart = std::move(fast);
         pr.end     = truncate(pr.end, L - pr.L_fast, lp.mach.l_stand);
+        // nothing of the END fits (leftover < l_stand): it is a truncated restart without an END, i.e. fast_trunc
+        // (flange V10 2026-11-12: fast_end_trunc runs without an END header failed the audit)
+        if (!pr.end.empty())
+            return pr;
+        pr.plan = RunPlan::FastTrunc;
         return pr;
     }
     pr.plan    = RunPlan::FastTrunc;
@@ -1398,6 +1471,81 @@ bool PelletScrewLaw::enabled(const PrintConfig &config)
     return enabled_from_env() || (!config.screw_law_enable.values.empty() && config.screw_law_enable.get_at(0));
 }
 
+// Keys the law takes over, with the forced value (serialized, one element of a vector option). The retract keys also
+// have a filament_<key> override, forced the same way when it is set (an override wins over the printer value).
+// z_hop is special: raised to the exit hop when lower (the law needs a lift at every stop).
+static const std::vector<std::pair<std::string, std::string>> &takeover_table()
+{
+    static const std::vector<std::pair<std::string, std::string>> t = {
+        { "retraction_length", "0" },          { "retract_restart_extra", "0" }, { "wipe", "0" },
+        { "retract_lift_above", "0" },         { "retract_lift_below", "0" },    { "z_hop_types", "Normal Lift" },
+        { "use_firmware_retraction", "0" },
+        { "wipe_on_loops", "0" },              { "wipe_before_external_loop", "0" },
+        { "seam_slope_type", "none" },         { "ironing_type", "no ironing" },
+        // pressure advance: explicitly 0 (enabled with value 0 -> Orca writes SET_PRESSURE_ADVANCE ADVANCE=0, lab rule)
+        { "enable_pressure_advance", "1" },    { "pressure_advance", "0" },     { "adaptive_pressure_advance", "0" },
+        { "max_volumetric_extrusion_rate_slope", "0" },
+    };
+    return t;
+}
+
+const std::vector<std::string> &PelletScrewLaw::takeover_keys()
+{
+    static const std::vector<std::string> keys = [] {
+        std::vector<std::string> k;
+        for (const auto &kv : takeover_table()) k.push_back(kv.first);
+        k.push_back("z_hop");
+        return k;
+    }();
+    return keys;
+}
+
+std::vector<std::string> PelletScrewLaw::takeover(DynamicPrintConfig &config)
+{
+    std::vector<std::string> changed;
+    const auto *en = config.option<ConfigOptionBools>("screw_law_enable");
+    if (!enabled_from_env() && !(en != nullptr && !en->values.empty() && en->get_at(0)))
+        return changed;
+    double hop = ScrewLaw::StopParams().exit_hop_mm;   // the law's exit hop (default when the JSON cannot be read here)
+    try {
+        if (enabled_from_env())
+            hop = ScrewLaw::LawParams::from_json_file(std::getenv("GINGER_SCREW_LAW")).stop.exit_hop_mm;
+        else if (const auto *p = config.option<ConfigOptionStrings>("screw_law_parameters"); p != nullptr && !p->values.empty() &&
+                 p->get_at(0).find_first_not_of(" \t\r\n") != std::string::npos)
+            hop = ScrewLaw::LawParams::from_json_text(p->get_at(0), "filament settings").stop.exit_hop_mm;
+    } catch (const std::exception &) {
+        // a bad characterization is reported by create() at the export
+    }
+    auto force = [&](const std::string &key, const std::string &one) {
+        ConfigOption *opt = config.optptr(key);
+        if (opt == nullptr || opt->is_nil()) return;   // missing, or a filament override not set
+        std::string v = one;
+        if (opt->is_vector())
+            for (size_t i = 1; i < static_cast<const ConfigOptionVectorBase *>(opt)->size(); ++i) v += "," + one;
+        const std::string old = opt->serialize();
+        if (old == v) return;
+        config.set_deserialize_strict(key, v);
+        changed.push_back(key + " " + old + " -> " + v);
+    };
+    const std::vector<std::string> &retract_keys = print_config_def.extruder_retract_keys();
+    for (const auto &kv : takeover_table()) {
+        force(kv.first, kv.second);
+        if (std::binary_search(retract_keys.begin(), retract_keys.end(), kv.first)) force("filament_" + kv.first, kv.second);
+    }
+    for (const char *key : { "z_hop", "filament_z_hop" }) {
+        ConfigOption *base = config.optptr(key);
+        auto *opt = dynamic_cast<ConfigOptionVector<double> *>(base);
+        if (opt == nullptr || base->is_nil()) continue;
+        const std::string old = base->serialize();
+        for (double &z : opt->values)
+            if (!std::isnan(z) && z < hop) z = hop;
+        if (base->serialize() != old) changed.push_back(std::string(key) + " " + old + " -> " + base->serialize());
+    }
+    if (!changed.empty())
+        BOOST_LOG_TRIVIAL(info) << "[SCREWLAW] takeover: " << changed.size() << " setting(s) forced by the law";
+    return changed;
+}
+
 std::unique_ptr<PelletScrewLaw> PelletScrewLaw::create(const PrintConfig &config)
 {
     if (!enabled(config))
@@ -1416,19 +1564,23 @@ std::unique_ptr<PelletScrewLaw> PelletScrewLaw::create(const PrintConfig &config
     }
     if (!config.screw_law_restart_scale.values.empty()) lp.knobs.restart_scale = config.screw_law_restart_scale.get_at(0);
     if (!config.screw_law_coast_scale.values.empty())   lp.knobs.coast_scale   = config.screw_law_coast_scale.get_at(0);
+    if (!config.screw_law_anchor.values.empty())        lp.knobs.anchor        = config.screw_law_anchor.get_at(0);
     if (!(lp.knobs.restart_scale > 0.) || !(lp.knobs.coast_scale > 0.))
         throw Slic3r::RuntimeError("Pellet screw law: the restart / coasting scales must be > 0 (Filament > Screw law)");
+    if (!(lp.knobs.anchor >= 0.))
+        throw Slic3r::RuntimeError("Pellet screw law: the anchor must be >= 0 (Filament > Screw law)");
     BOOST_LOG_TRIVIAL(info) << "[SCREWLAW] law loaded from " << path << " (" << lp.version << "): knobs k_r " << lp.knobs.kr_0
                             << (lp.knobs.kr_1 != 0. ? " (sloped)" : "") << ", k_e " << lp.knobs.ke_0 << (lp.knobs.ke_1 != 0. ? " (sloped)" : "")
                             << (lp.knobs.ke_wall_set ? ", ke_wall set" : ", ke_wall = k_e") << ", reverse " << lp.stop.reverse_mm3
-                            << " mm3, k_r_trunc " << lp.short_runs.k_r_trunc << ", q_max " << lp.mach.q_max;
+                            << " mm3 (strappo " << lp.stop.strappo_reverse_mm3 << " mm3, lift at sep " << lp.stop.strappo_lift_at_sep << ", vertical lift " << lp.stop.strappo_lift_vertical << "), k_r_trunc " << lp.short_runs.k_r_trunc << ", q_max " << lp.mach.q_max;
     if (lp.coef.general)
         BOOST_LOG_TRIVIAL(info) << "[SCREWLAW] law_general: anchor <= " << lp.coef.anchor_cap_A << " A, f G1, " << lp.coef.anchor_max_cmd
                                 << " mm3 cmd; creep <= " << lp.coef.creep_cap_A << " A; fit_total " << lp.coef.fit_total
                                 << "; coast floor min(" << lp.coef.v_floor << ", " << lp.coef.coast_floor_rel << " v); coarse END below "
                                 << lp.coef.end_coarse_v << " mm/s (moves >= " << lp.coef.end_seg_min << " mm)"
-                                << (lp.knobs.ke_wall_set ? strfmt("; ke_wall %g %+g ln(Q/%g) (valid 157-315 mm3/s, clamped outside)",
-                                                                  lp.knobs.ke_wall_0, lp.knobs.ke_wall_1, lp.knobs.q_ref)
+                                << (lp.knobs.ke_wall_set ? strfmt("; ke_wall %g %+g ln(Q/%g) (fit 157-315 mm3/s; Q held in [%g, %g], 0 = extrapolated)",
+                                                                  lp.knobs.ke_wall_0, lp.knobs.ke_wall_1, lp.knobs.q_ref,
+                                                                  lp.knobs.ke_wall_q_min, lp.knobs.ke_wall_q_max)
                                                          : std::string());
     if (!config.use_relative_e_distances.value)
         BOOST_LOG_TRIVIAL(warning) << "[SCREWLAW] use_relative_e_distances is off: the screw law requires relative E (M83)";
@@ -1444,6 +1596,7 @@ std::unique_ptr<PelletScrewLaw> PelletScrewLaw::create(const PrintConfig &config
 
     ScrewLaw::StageConfig cfg;
     cfg.relative_e = config.use_relative_e_distances.value;
+    if (!config.nozzle_diameter.values.empty()) cfg.nozzle_d = config.nozzle_diameter.get_at(0);
     s_active_stop_travel_mm = lp.mach.stop_travel_mm;
     // Settings that would make the law fail silently at the printer: errors before the export starts.
     {
@@ -1455,9 +1608,11 @@ std::unique_ptr<PelletScrewLaw> PelletScrewLaw::create(const PrintConfig &config
         if (config.enable_prime_tower.value)
             bad("the prime tower is not supported (single screw): disable it");
         const double z_hop = config.z_hop.values.empty() ? 0. : config.z_hop.get_at(0);
-        if (z_hop <= 0. || z_hop < lp.stop.exit_hop_mm)
+        double hop_max = lp.stop.exit_hop_mm;
+        for (const auto &so : lp.stop_by_object) hop_max = std::max(hop_max, so.second.exit_hop_mm);
+        if (z_hop <= 0. || z_hop < hop_max)
             bad(strfmt("z_hop is %g mm: the slicer must lift at every stop, set z_hop >= %g mm (3 mm in the tests) in the printer "
-                       "or as a filament override", z_hop, std::max(1., lp.stop.exit_hop_mm)));
+                       "or as a filament override", z_hop, std::max(1., hop_max)));
         if (!config.retract_lift_above.values.empty() && config.retract_lift_above.get_at(0) > 0.)
             bad("retract_lift_above must be 0: the slicer must lift at every height");
         if (!config.retract_lift_below.values.empty() && config.retract_lift_below.get_at(0) > 0.)
@@ -1489,6 +1644,7 @@ PelletScrewLaw::PelletScrewLaw(ScrewLaw::LawParams lp, ScrewLaw::StageConfig cfg
 {
     m_base_restart_scale = m_lp.knobs.restart_scale;
     m_base_coast_scale   = m_lp.knobs.coast_scale;
+    m_base_anchor        = m_lp.knobs.anchor;
     m_f       = m_cfg.init_f;
     m_accel   = std::min(m_lp.mach.travel_acc_default, m_cfg.max_accel);
     m_accel_raw = m_lp.mach.travel_acc_default;
@@ -1557,7 +1713,7 @@ void PelletScrewLaw::parse(const std::string &g)
         pos = nl ? line_end + 1 : n;
 
         m.f = m_f; m.accel = m_accel; m.accel_raw = m_accel_raw; m.scv = m_scv; m.role = m_role; m.layer = m_layer;
-        m.line = m_line_base + m_moves.size(); m.rel_xyz = m_rel_xyz;
+        m.line = m_line_base + m_moves.size(); m.rel_xyz = m_rel_xyz; m.obj = m_obj;
         for (int k = 0; k < 3; ++k) m.p0[k] = m.p1[k] = m_pos[k];
         ++m_stats.lines;
 
@@ -1575,6 +1731,18 @@ void PelletScrewLaw::parse(const std::string &g)
                 m_role = int(it - m_roles.begin()); m.role = m_role;
             } else if (sl_starts(p, end, ";PAUSE_PRINT") || sl_starts(p, end, ";COLOR_CHANGE")) {
                 mark_pause(m);   // Orca's tag before the machine pause / filament change G-code
+            } else if (sl_starts(p, end, "; printing object ")) {
+                std::string name(p + 18, end);
+                auto it = std::find(m_objects.begin(), m_objects.end(), name);
+                if (it == m_objects.end()) { m_objects.push_back(name); it = m_objects.end() - 1; }
+                m_obj = int(it - m_objects.begin()); m.obj = m_obj;
+            } else if (sl_starts(p, end, "; stop printing object")) {
+                m_obj = -1; m.obj = -1;
+            } else if (sl_starts(p, end, ";_ERS_PATH")) {   // slicer tag before a closed loop (GCode::extrude_loop)
+                const std::string t(p, end);
+                const size_t k = t.find("side=");
+                if (t.find("loop=1") != std::string::npos && k != std::string::npos && k + 5 < t.size() && (t[k + 5] == 'L' || t[k + 5] == 'R'))
+                    m.path_side = t[k + 5];
             } else if (sl_starts(p, end, ";WIPE_START")) {
                 if (m_stats.in_retracts + m_stats.in_fw_retracts + m_stats.in_wipes == 0)
                     m_first_bad_input = strfmt("wipe (;WIPE_START) at layer %d (Z %.3f), stage line %zu", m_layer, m_pos[2], m.line + 1);
@@ -2081,7 +2249,8 @@ void PelletScrewLaw::analyse(std::vector<std::pair<size_t, std::string>> *notes)
 // - The chunk is parsed (input moves M), the runs found on the input; then the output is written line by line.
 //   Lines outside the law are copied verbatim (the slice of the input). Before a verbatim move the stream state
 //   it relies on is restored when the law changed it: modal F (only for G0-G3 lines without F, "G1 F<orig> ;_ERS_F")
-//   and ACCEL ("SET_VELOCITY_LIMIT ACCEL=<orig> ;_ERS_ACC"); the ACCEL is also restored right after every law block.
+//   and ACCEL ("SET_VELOCITY_LIMIT ACCEL=<orig> ;_ERS_ACC"; since 2026-11-08 the law moves keep the input ACCEL, so this
+//   only follows the input's own ACCEL changes).
 // - A run = its extrusion moves (path, arc length s from 0 to L) + the lines between them (in-run lines: comments,
 //   short travels, fan...). The law segments (merge_standing of plan_run) are laid along the ORIGINAL path: the
 //   restart from s = 0, the END over the last L_end mm; a segment crossing a vertex is split there (same F, E
@@ -2237,23 +2406,25 @@ void PelletScrewLaw::gap_guardrails()
 }
 
 // Parameter Sweep of the screw-law knobs (GCode, calib.hpp): ";_ERS_SWEEP default" restores the filament scales,
-// ";_ERS_SWEEP [obj=N] screw_law_restart_scale=v | screw_law_coast_scale=v" sets the scale (absolute, x the knob) for
-// the runs that follow in print order; other keys are ignored.
+// ";_ERS_SWEEP [obj=N] screw_law_restart_scale=v | screw_law_coast_scale=v | screw_law_anchor=v" sets the scale
+// (absolute, x the knob) or the anchor (mm3, 0 = formula) for the runs that follow in print order; other keys are ignored.
 void PelletScrewLaw::sweep_tag(const char *p, const char *end)
 {
     const std::string s(p, end);
     if (s.find("default") != std::string::npos) {
         m_lp.knobs.restart_scale = m_base_restart_scale;
         m_lp.knobs.coast_scale   = m_base_coast_scale;
+        m_lp.knobs.anchor        = m_base_anchor;
         return;
     }
-    static const char *keys[2] = { "screw_law_restart_scale=", "screw_law_coast_scale=" };
-    for (int i = 0; i < 2; ++i) {
+    static const char *keys[3] = { "screw_law_restart_scale=", "screw_law_coast_scale=", "screw_law_anchor=" };
+    double *knob[3] = { &m_lp.knobs.restart_scale, &m_lp.knobs.coast_scale, &m_lp.knobs.anchor };
+    for (int i = 0; i < 3; ++i) {
         const size_t k = s.find(keys[i]);
         if (k == std::string::npos) continue;
         const double v = std::strtod(s.c_str() + k + std::strlen(keys[i]), nullptr);
-        if (!(v > 0.)) continue;
-        (i == 0 ? m_lp.knobs.restart_scale : m_lp.knobs.coast_scale) = v;
+        if (!(i == 2 ? v >= 0. : v > 0.)) continue;
+        *knob[i] = v;
     }
 }
 
@@ -2279,7 +2450,7 @@ void PelletScrewLaw::push_move(ScrewLaw::Move &&mv, const char *what)
                                            mv.p1[2], mv.p1[0], mv.p1[1]); };
         if (mv.e < -1e-9 && mv.type != MoveType::Retract)
             fail("negative E on an emitted move" + where(), nullptr);
-        if (mv.e < -1e-9 && std::strcmp(what, "screw reverse") != 0)
+        if (mv.e < -1e-9 && std::strcmp(what, "screw reverse") != 0 && std::strcmp(what, "strappo reverse") != 0)
             fail(strfmt("negative E %.5f on an emitted move other than the screw reverse", mv.e) + where(), nullptr);
         if (mv.eonly && mv.e > mp.max_extrude_only_e + 1e-9)
             fail(strfmt("extrude-only move E %.3f mm > machine.max_extrude_only_e %.1f (Klipper max_extrude_only_distance)",
@@ -2291,9 +2462,18 @@ void PelletScrewLaw::push_move(ScrewLaw::Move &&mv, const char *what)
     m_piece.push_back(std::move(mv));
 }
 
+// The G0-G3 line writes a Z word (also when Z does not change for the parser, e.g. "G1 X.. Y.. Z<layer Z>").
+static bool line_sets_z(const std::string &g, const ScrewLaw::Move &m)
+{
+    for (size_t i = m.begin + 1, e = m.begin + m.len; i < e && g[i] != ';'; ++i)
+        if ((g[i] == 'Z' || g[i] == 'z') && (g[i - 1] == ' ' || g[i - 1] == '\t')) return true;
+    return false;
+}
+
 void PelletScrewLaw::put_verbatim(Out &o, const ScrewLaw::Move &m, bool origin)
 {
     using namespace ScrewLaw;
+    if (m_gap_skip && m.motion) { ++m_stats.gap_skipped; return; }   // replaced by the strappo travel + landing (put_strappo)
     if (m.type == MoveType::Other && m.len > 11 && o.g->compare(m.begin, 11, ";_ERS_SWEEP") == 0)
         sweep_tag(o.g->data() + m.begin + 11, o.g->data() + m.begin + m.len);   // knobs of the runs that follow
     if (m.motion && !m.has_f && m_emit_f != m.f) {
@@ -2303,11 +2483,20 @@ void PelletScrewLaw::put_verbatim(Out &o, const ScrewLaw::Move &m, bool origin)
     }
     if (m.plan && !m.eonly && m.type != MoveType::Dwell && m_emit_accel != m.accel_raw)
         put_accel(o, m.accel_raw);
+    if (m_exit_lifted && m.motion && m.plan && !m.eonly) {   // after a stop exit (put_exit)
+        if (m.type == MoveType::Extrude)
+            exit_down(o);                                    // (an extrusion always opens a run: defensive)
+        else if (m.p1[2] != m.p0[2] || line_sets_z(*o.g, m))
+            m_exit_lifted = false;                           // the slicer moves Z itself: its Z is the real one again
+        else
+            ++m_stats.exit_lifted_moves;                     // flat input move: done at the exit height
+    }
     const size_t line = m_out_line + o.lines;
     o.verbatim(m);
     if (m.motion && m.has_f) m_emit_f = m.f;
     if (m.sets_accel) m_emit_accel = m.accel_raw;
     for (int c = 0; c < 3; ++c) m_epos[c] = m.p1[c];   // p1 = position after every line (G92 / G28 included)
+    if (m_exit_lifted) m_epos[2] = m_exit_zhop;        // the input Z is the layer Z, the head is still at the exit height
     if (m.plan || origin) {
         Move c = m;
         c.line = line;
@@ -2325,27 +2514,18 @@ void PelletScrewLaw::put_accel(Out &o, double acc_raw)
 }
 
 // One moving piece of a law segment (or the outside part of a split input move): p1 already the exact target.
+// The law never changes the acceleration (2026-11-08): every piece runs at the input ACCEL of the move it replaces,
+// the law ramps are feedrate profiles only.
 void PelletScrewLaw::put_law_move(Out &o, const ScrewLaw::Move &ref, const double p1[3], bool z, int dec, long long e_units,
-                                  double F, double acc, const std::string &tag, bool split)
+                                  double F, const std::string &tag, bool split)
 {
     using namespace ScrewLaw;
-    double acc_r = acc;
-    if (split) {   // input E/mm part: the input ACCEL
-        if (m_emit_accel != ref.accel_raw) put_accel(o, ref.accel_raw);
-        acc_r = ref.accel_raw;
-    } else {
-        acc_r = std::strtod(sl_g(acc).c_str(), nullptr);
-        if (m_emit_accel != acc_r) {
-            o.put("SET_VELOCITY_LIMIT ACCEL=" + sl_g(acc) + " ;_ERS_ACC");
-            m_emit_accel = acc_r;
-            ++m_stats.accel_lines;
-        }
-    }
+    if (m_emit_accel != ref.accel_raw) put_accel(o, ref.accel_raw);
     Move mv;
     mv.type = e_units > 0 ? MoveType::Extrude : MoveType::Travel;
     mv.motion = mv.has_f = true;
     mv.role = ref.role; mv.layer = ref.layer; mv.scv = ref.scv;
-    mv.accel_raw = acc_r; mv.accel = std::min(acc_r, m_cfg.max_accel);
+    mv.accel_raw = ref.accel_raw; mv.accel = std::min(ref.accel_raw, m_cfg.max_accel);
     for (int c = 0; c < 3; ++c) mv.p0[c] = m_epos[c];
     mv.p1[0] = sl_round(p1[0], dec); mv.p1[1] = sl_round(p1[1], dec); mv.p1[2] = z ? sl_round(p1[2], dec) : m_epos[2];
     mv.e = double(e_units) * 1e-5;
@@ -2424,17 +2604,159 @@ void PelletScrewLaw::advance(Out &o, Path &path, double target, const std::funct
 
 // Law segments laid along the path from path.s; s_nominal = nominal arc length of the block start (segment ends are
 // s_nominal + cumulated L, snapped). Segment E spread over its (snapped) length, 5-decimal error diffusion per segment.
-void PelletScrewLaw::lay_block(Out &o, Path &path, const std::vector<ScrewLaw::Segment> &segs, double A_ref, bool rampup, double s_nominal)
+// Vertex snapping: Klipper limits the junction speed at a path vertex with the centripetal bound
+// v^2 <= 0.5 d a / tan(turn/2), d = the SHORTER adjoining move; a law boundary a few 0.1 mm from a curve vertex leaves a
+// short piece there and the head brakes at every vertex of curved runs (2026-10-31: ~20 mm/s; 2026-11-08 at 200 mm/s with
+// the print ACCEL: taper 200 -> 40 mm/s, the head shook at every END start, seamT8c). A boundary between two moving
+// Acc / Tail / Taper / Coast segments within d_need = SNAP_MARGIN x 2 v^2 tan(turn/2) / a of a turning vertex (<= SNAP_TURN_MAX
+// and half a chord; ~0.4 mm at 200 mm/s and 2500 mm/s2) is moved onto it, and a boundary passed by a moved one collapses
+// onto the same vertex; E and time are re-cut from the nominal cumulative E(s) / t(s). Creep / Down (E/mm steps sized on the
+// extruder ICV, slow) and straight paths are laid as designed. The re-cut E/mm is an average of neighbouring design steps
+// (seamT8j: worst laid junction 19.5 mm3/s against the extruder ICV 30). The restart block end may move onto a vertex
+// too (s_max >= 0: the input E/mm part follows, the last segment is extrapolated over the stretch); the END block end is the
+// run end and never moves. When the block starts past s_nominal (END cut moved forward) that stretch was laid with the input
+// E/mm and the block's E / time over it are dropped; otherwise the block totals are unchanged.
+static constexpr double SNAP_TURN_MAX = 1.0, SNAP_TURN_MIN_DEG = 0.5, SNAP_MARGIN = 1.5;
+
+// END speed steps (2026-11-08): the taper / coast segments are constant-F pieces (one per taper step / dt_coast); at the
+// print ACCEL Klipper takes each step (up to ~12 mm/s at the coast start) in a few ms and the head knocked 25-40 times a
+// second at 150-200 mm/s (seamT8a). Each taper / coast segment is split into pieces whose speed goes linearly from the mean
+// with the previous segment to the mean with the next one, steps <= END_DV_MAX; the piece times are scaled so that the
+// segment keeps its time, E stays proportional to the length (same E/mm, same ICV steps between segments).
+static constexpr double END_DV_MAX = 1.0;
+
+// v_in: the head speed before the block (the input wall), the first segment ramps from it.
+static std::vector<ScrewLaw::Segment> smooth_end_steps(const std::vector<ScrewLaw::Segment> &segs, double l_stand, double v_in)
+{
+    using namespace ScrewLaw;
+    auto moving = [&](size_t j) { return segs[j].L >= l_stand && segs[j].dt > 0.; };
+    std::vector<Segment> out;
+    out.reserve(segs.size());
+    for (size_t j = 0; j < segs.size(); ++j) {
+        const Segment &q = segs[j];
+        if (!moving(j) || (q.kind != SegKind::Taper && q.kind != SegKind::Coast)) { out.push_back(q); continue; }
+        const double v  = q.L / q.dt;
+        const double va = j > 0 && moving(j - 1) ? 0.5 * (v + segs[j - 1].L / segs[j - 1].dt) : (v_in > 0. ? v_in : v);
+        const double vb = j + 1 < segs.size() && moving(j + 1) ? 0.5 * (v + segs[j + 1].L / segs[j + 1].dt) : v;
+        const int n = std::clamp(int(std::ceil(std::abs(vb - va) / END_DV_MAX)), 1, std::max(1, int(q.L / (2. * l_stand))));
+        if (n == 1) { out.push_back(q); continue; }
+        std::vector<double> dts(size_t(n), 0.);
+        double tsum = 0.;
+        for (int i = 0; i < n; ++i) {
+            dts[size_t(i)] = q.L / n / std::max(1e-6, va + (vb - va) * (i + 0.5) / n);
+            tsum += dts[size_t(i)];
+        }
+        for (int i = 0; i < n; ++i) {
+            Segment p = q;
+            p.L = q.L / n; p.E = q.E / n; p.dt = dts[size_t(i)] * q.dt / tsum;
+            out.push_back(p);
+        }
+    }
+    return out;
+}
+
+static double turn_deg(const ScrewLaw::Move &a, const ScrewLaw::Move &b)
+{
+    const double ax = a.p1[0] - a.p0[0], ay = a.p1[1] - a.p0[1], bx = b.p1[0] - b.p0[0], by = b.p1[1] - b.p0[1];
+    const double la = std::hypot(ax, ay), lb = std::hypot(bx, by);
+    if (la < 1e-9 || lb < 1e-9) return 0.;
+    return std::acos(std::clamp((ax * bx + ay * by) / (la * lb), -1., 1.)) * 180. / M_PI;
+}
+
+// The inner path vertex nearest to s (within [lo, hi], < SNAP_TURN_MAX and half of its chords) whose Klipper vertex bound at
+// speed v needs the pieces next to it to be longer than their distance from s (x SNAP_MARGIN); s itself when there is none.
+double PelletScrewLaw::vertex_cut(const Path &path, double s, double v, double lo, double hi) const
+{
+    const size_t n = path.P.size();
+    double best = s, dbest = SNAP_TURN_MAX;
+    auto it = std::lower_bound(path.S.begin(), path.S.end(), s);
+    for (auto jt = it == path.S.begin() ? it : it - 1; jt != path.S.end() && jt <= it; ++jt) {
+        const size_t i = size_t(jt - path.S.begin());
+        if (i == 0 || i >= n || *jt < lo - 1e-9 || *jt > hi + 1e-9) continue;   // run start / end: not an inner vertex
+        const double d = std::abs(*jt - s);
+        const double half = 0.5 * std::min(path.S[i] - path.S[i - 1], path.S[i + 1] - path.S[i]);
+        const double turn = turn_deg((*path.M)[path.P[i - 1]], (*path.M)[path.P[i]]);
+        if (turn <= SNAP_TURN_MIN_DEG || d >= dbest || d > half) continue;
+        if (d <= SNAP_MARGIN * 2. * v * v * std::tan(0.5 * turn * M_PI / 180.) / std::max(1., (*path.M)[path.P[i]].accel)) {
+            best = *jt; dbest = d;
+        }
+    }
+    return best;
+}
+
+void PelletScrewLaw::lay_block(Out &o, Path &path, const std::vector<ScrewLaw::Segment> &segs_in, double A_ref, bool rampup, double s_nominal,
+                               double s_max)
 {
     using namespace ScrewLaw;
     const double l_stand = m_lp.mach.l_stand;
-    double c = s_nominal;
+    const std::vector<Segment> segs = rampup ? segs_in : smooth_end_steps(segs_in, l_stand, path.cur().f / 60.);
+    auto smooth = [&](const Segment &q) {
+        return q.L >= l_stand && (q.kind == SegKind::Tail || q.kind == SegKind::Coast || q.kind == SegKind::Acc || q.kind == SegKind::Taper);
+    };
+    // nominal boundaries of the moving segments (cumulative s, E, t) and the snapped ones
+    std::vector<double> cs(segs.size(), 0.), ce(segs.size(), 0.), ct(segs.size(), 0.), snapped(segs.size(), 0.);
+    {
+        double c = s_nominal, e = 0., t = 0.;
+        for (size_t j = 0; j < segs.size(); ++j) {
+            if (segs[j].L >= l_stand) { c += segs[j].L; e += segs[j].E; t += segs[j].dt; }
+            cs[j] = c; ce[j] = e; ct[j] = t; snapped[j] = path.snap(c);
+        }
+    }
+    std::vector<char> vs(segs.size(), 0);   // boundary j moved onto a vertex
+    // the block may start past s_nominal (END cut moved onto a vertex): that stretch was laid by lay_plain with the input E/mm,
+    // so the block's E and time from s_nominal to s_start are dropped, not crammed into its first piece
+    const double s_start = std::max(s_nominal, path.s);
+    double lo = s_start;                    // previous boundary as laid
+    size_t j_last = segs.size();            // the block end boundary (last moving segment): moves only when s_max >= 0
+    for (size_t j = 0; j < segs.size(); ++j) if (segs[j].L >= l_stand) j_last = j;
     for (size_t j = 0; j < segs.size(); ++j) {
-        const Segment &q = segs[j];
-        const std::string tag = std::string(rampup ? "_ERS_RAMPUP " : "_ERS_RAMPDOWN ") + seg_kind_name(q.kind) + " i=" + std::to_string(j);
-        if (q.L < l_stand) { put_standing(o, path.cur(), q.E, q.dt, tag); continue; }
-        c += q.L;
-        const double F = 60. * q.L / q.dt, s0 = path.s, target = path.snap(c), Ls = target - s0;
+        if (segs[j].L < l_stand) continue;
+        // a boundary the previous one already passed (moved onto a vertex beyond it) collapses onto that vertex: the
+        // pieces next to a vertex must not be shorter than the snap distance (2026-11-08: a 0.25 mm acc piece 0.009 mm
+        // short of a 2.8 deg vertex kept its 0.259 mm neighbour, the head braked from ~160 to ~115 mm/s)
+        if (j != j_last && cs[j] < lo - 1e-9) { snapped[j] = lo; vs[j] = 1; continue; }
+        // the restart block end (s_max >= 0) is followed by the input E/mm part: it may move onto a vertex too (2026-11-08:
+        // the 0.1-0.5 mm split pieces there braked the head); the END block ends at the run end and never moves
+        const bool inner = j + 1 < segs.size() && j != j_last && smooth(segs[j]) && smooth(segs[j + 1]);
+        if (inner || (j == j_last && s_max >= 0. && smooth(segs[j]))) {
+            const double v = inner ? std::max(segs[j].L / segs[j].dt, segs[j + 1].L / segs[j + 1].dt) : segs[j].L / segs[j].dt;
+            // within [previous boundary, block end): order kept; a boundary on the vertex the previous one already took,
+            // or passed by this one, collapses its segment (E and time go to the next one through the cumulatives)
+            const double hi = inner ? cs[j_last] - l_stand : s_max;
+            const double best = vertex_cut(path, cs[j], v, lo, hi);
+            if (best != cs[j] && best != snapped[j]) { snapped[j] = best; vs[j] = 1; ++m_stats.vertex_snaps; }
+        }
+        lo = snapped[j];
+    }
+    // cumulative nominal E / t at arc length x (piecewise linear over the moving segments)
+    auto cum = [&](double x, const std::vector<double> &cv) {
+        double c0 = s_nominal, v0 = 0.;
+        for (size_t j = 0; j < segs.size(); ++j) {
+            if (segs[j].L < l_stand) continue;
+            // the last moving segment is extrapolated when the restart block end moved forward onto a vertex (the stretch
+            // was laid with that segment's E and time only: 197 -> 203 mm/s and -3 % E/mm in 56 of 321 seamT8j runs)
+            if (x <= cs[j] + 1e-12 || j == j_last)
+                return v0 + (cv[j] - v0) * std::clamp((x - c0) / segs[j].L, 0., j == j_last ? 1e9 : 1.);
+            c0 = cs[j]; v0 = cv[j];
+        }
+        return v0;
+    };
+    double s_prev = s_start;   // start of the next moving segment as laid
+    bool prev_vs = s_start > s_nominal + 1e-9;   // that start is a vertex-snapped boundary (re-cut from the cumulatives)
+    for (size_t j = 0; j < segs.size(); ++j) {
+        const Segment &q0 = segs[j];
+        const std::string tag = std::string(rampup ? "_ERS_RAMPUP " : "_ERS_RAMPDOWN ") + seg_kind_name(q0.kind) + " i=" + std::to_string(j);
+        if (q0.L < l_stand) { put_standing(o, path.cur(), q0.E, q0.dt, tag); continue; }
+        Segment q = q0;
+        const double end = snapped[j];
+        if (vs[j] || prev_vs) {   // a vertex-snapped end or start: E and time re-cut from the nominal cumulatives
+            q.L  = end - s_prev;
+            q.E  = cum(end, ce) - cum(s_prev, ce);
+            q.dt = cum(end, ct) - cum(s_prev, ct);
+        }
+        s_prev = end; prev_vs = vs[j] != 0;
+        if (q.L <= 1e-9 || q.dt <= 0.) continue;   // collapsed onto a vertex
+        const double F = 60. * q.L / q.dt, s0 = path.s, target = end, Ls = target - s0;
         const long long e_tot = std::llround(q.E * 1e5);
         long long e_done = 0;
         advance(o, path, target, [&](size_t k, double a, double b) {
@@ -2445,7 +2767,7 @@ void PelletScrewLaw::lay_block(Out &o, Path &path, const std::vector<ScrewLaw::S
             path.point(k, b, p1);
             const Move &m = (*path.M)[path.P[k]];
             const bool z = std::abs(m.p1[2] - m.p0[2]) > 1e-9;
-            put_law_move(o, m, p1, z, path.decimals(k, b), e_cum - e_done, F, q.acc,
+            put_law_move(o, m, p1, z, path.decimals(k, b), e_cum - e_done, F,
                          tag + strfmt(" e0=%.5f", A_ref * piece), false);
             e_done = e_cum;
         });
@@ -2469,7 +2791,7 @@ void PelletScrewLaw::lay_plain(Out &o, Path &path, double target)
         double p1[3];
         path.point(k, b, p1);
         const bool z = std::abs(m.p1[2] - m.p0[2]) > 1e-9;
-        put_law_move(o, m, p1, z, path.decimals(k, b), std::llround(m.e * piece / m.L * 1e5), m.f, m.accel_raw, "_ERS_SPLIT", true);
+        put_law_move(o, m, p1, z, path.decimals(k, b), std::llround(m.e * piece / m.L * 1e5), m.f, "_ERS_SPLIT", true);
     });
 }
 
@@ -2493,7 +2815,594 @@ void PelletScrewLaw::time_piece()
     m_moves.clear();
 }
 
-void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, const ScrewLaw::Run &run)
+// ------------------------------------------------------------------------------------- strappo exit (2026-11-12)
+// Study ginger-screw-dynamics/studies/2026-11-11_stacco (README s6-s9). A PETG hair is spun, not snapped: lifted at the
+// orifice it is fed freely by the cone and never breaks. Leaving the bead AT LAYER HEIGHT and fast roots it at the face
+// edge, where it can only be fed through the film under the face: it is choked and breaks (choke.py). Sequence after the
+// pause: press (end of the pause) -> wipe forward over the start of the same closed loop -> strappo (lateral offset
+// y = s tan theta towards the material side, following the loop) -> eased lift while still following the loop ->
+// straight travel at the hop height to above the next run start -> eased descent straight down onto it. The Z velocity is a Hann ramp
+// in TIME (dry tests P3/P4 on the G2 #2: no Z vibration above what the XY motion already leaves, against 50-110 um of a
+// vertical hop / straight ramp), laid on the XY timing of a local planner (same junctions as the stage planner), with
+// every piece's slope below the Kalico Z caps so the XY speed is not touched. stop.strappo_lift_vertical: no eased lift
+// along the loop - braking to rest at the layer, one straight G1 Z up at machine.z_max_v, travel, eased landing.
+struct PelletScrewLaw::StrappoPlan {
+    struct Piece { double p[3]; double F; const char *tag; };
+    std::vector<Piece> pieces;
+    double press = 0., z0 = 0., z_top = 0., z1 = 0.;
+    bool   lands = false;
+    double theta = 0., y_sep = 0., s_sep = 0., v_sep = 0., t_total = 0., R_min = 0.;
+    double helix_r = 0., helix_deg = 0.;   // helix lift (0 = lift along the loop)
+    std::vector<double> t;                 // planned time at the end of each piece (the pieces before the travel)
+};
+
+namespace {
+
+// Planner over a short chain of moves (start and end at rest): junctions, passes and trapezoids as move_time.
+void sl_plan_chain(std::vector<ScrewLaw::Move> &ch, double icv)
+{
+    const size_t n = ch.size();
+    std::vector<double> v(n + 1, 0.);
+    for (size_t k = 1; k < n; ++k) v[k] = sl_junction(ch[k - 1], ch[k], icv);
+    for (size_t k = n; k-- > 0;) v[k] = std::min(v[k], std::sqrt(v[k + 1] * v[k + 1] + 2. * ch[k].a * ch[k].L));
+    for (size_t k = 0; k < n; ++k) v[k + 1] = std::min(v[k + 1], std::sqrt(v[k] * v[k] + 2. * ch[k].a * ch[k].L));
+    double t = 0.;
+    for (size_t k = 0; k < n; ++k) {
+        ScrewLaw::Move &m = ch[k];
+        const double v0 = v[k], v1 = v[k + 1], a = m.a, L = m.L;
+        double vc = m.v, la = std::max(0., (vc * vc - v0 * v0) / (2 * a)), ld = std::max(0., (vc * vc - v1 * v1) / (2 * a));
+        if (la + ld > L) {
+            vc = std::sqrt(std::max(0., (2 * a * L + v0 * v0 + v1 * v1) / 2));
+            la = std::max(0., (vc * vc - v0 * v0) / (2 * a)); ld = L - la;
+        }
+        m.v0 = v0; m.v1 = v1; m.vc = vc; m.la = la; m.ld = ld;
+        m.ta = (vc - v0) / a; m.td = (vc - v1) / a; m.tc = vc > 0. ? std::max(0., (L - la - ld) / vc) : 0.;
+        m.t0 = t; t += m.ta + m.tc + m.td; m.t1 = t;
+    }
+}
+
+// distance travelled along a planned move after tau seconds
+double sl_s_at(const ScrewLaw::Move &m, double tau)
+{
+    tau = std::clamp(tau, 0., m.ta + m.tc + m.td);
+    if (tau <= m.ta) return m.v0 * tau + 0.5 * m.a * tau * tau;
+    if (tau <= m.ta + m.tc) return m.la + m.vc * (tau - m.ta);
+    const double u = tau - m.ta - m.tc;
+    return m.la + m.vc * m.tc + m.vc * u - 0.5 * m.a * u * u;
+}
+
+// Eased Z travel of h: Hann velocity ease-in over T, plateau at V, ease-out over T (as stacco_pattern.eased_z).
+struct Ease {
+    double h = 0., T = 0., V = 0., hold = 0.;
+    Ease(double h_, double T_, double Vmax) : h(std::max(h_, 0.)), T(T_)
+    {
+        V = std::min(Vmax, std::max(h, 1e-9) / T);
+        hold = std::max(0., (h - V * T) / V);
+    }
+    double dur() const { return 2. * T + hold; }
+    double ramp(double t) const { return V / 2. * (t - T / M_PI * std::sin(M_PI * t / T)); }
+    double z(double t) const   // 0..h
+    {
+        if (t <= 0.) return 0.;
+        if (t >= dur()) return h;
+        if (t <= T) return ramp(t);
+        if (t <= T + hold) return ramp(T) + V * (t - T);
+        return h - ramp(dur() - t);
+    }
+    // piece boundaries (time from the start): n per ramp, the plateau in pieces <= dt
+    std::vector<double> knots(double dt) const
+    {
+        const int n = std::max(8, int(std::ceil(T / dt - 1e-9)));
+        std::vector<double> k;
+        for (int i = 1; i <= n; ++i) k.push_back(T * i / n);
+        if (hold > 0.) {
+            const int m = std::max(1, int(std::ceil(hold / dt - 1e-9)));
+            for (int i = 1; i <= m; ++i) k.push_back(T + hold * i / m);
+        }
+        for (int i = 1; i <= n; ++i) k.push_back(T + hold + T * i / n);
+        return k;
+    }
+};
+
+// A gap line the strappo exit may replace (motion) or keep (comments, fan).
+bool sl_gap_line_ok(const std::string &g, const ScrewLaw::Move &m)
+{
+    using ScrewLaw::MoveType;
+    if (m.motion) return !m.rel_xyz && (m.type == MoveType::Travel || m.type == MoveType::ZMove || !m.plan);
+    if (m.type != MoveType::Other) return false;
+    size_t i = m.begin;
+    const size_t e = m.begin + m.len;
+    while (i < e && (g[i] == ' ' || g[i] == '\t')) ++i;
+    if (i == e || g[i] == ';') return true;
+    auto word = [&](const char *w) {
+        const size_t l = std::strlen(w);
+        if (e - i < l) return false;
+        for (size_t j = 0; j < l; ++j) if (sl_upper(g[i + j]) != w[j]) return false;
+        return e - i == l || g[i + l] == ' ' || g[i + l] == '\t' || g[i + l] == ';';
+    };
+    // zero-time lines Orca writes between objects / for the progress (the strappo travel is laid before them)
+    return word("M106") || word("M107") || word("M73") || word("M117") || word("EXCLUDE_OBJECT_START") || word("EXCLUDE_OBJECT_END");
+}
+
+} // namespace
+
+bool PelletScrewLaw::plan_strappo(const Out &o, const std::vector<ScrewLaw::Move> &M, const ScrewLaw::Run &run, size_t next_first,
+                                  StrappoPlan &xp)
+{
+    using namespace ScrewLaw;
+    const StopParams &sp = m_lp.stop;
+    auto fb = [&](const char *why) { ++m_stats.strappo_fallback[why]; return false; };
+    if (sp.exit_hop_mm <= 0.) return fb("exit_hop_mm 0");
+    // ---- the last closed loop of the run, tagged by the slicer
+    size_t tag = size_t(-1);
+    for (size_t i = run.last + 1; i-- > 0;) {
+        if (M[i].path_side) { tag = i; break; }
+        if (i < run.first && M[i].type == MoveType::Extrude) break;
+    }
+    if (tag == size_t(-1)) return fb("no loop tag");
+    size_t ls = tag + 1;
+    while (ls <= run.last && M[ls].type != MoveType::Extrude) ++ls;
+    if (ls > run.last || ls < run.first) return fb("no loop tag");
+    for (size_t i = ls; i <= run.last; ++i)
+        if (M[i].plan && M[i].type != MoveType::Extrude) return fb("loop broken");
+    std::vector<double> PX { M[ls].p0[0] }, PY { M[ls].p0[1] }, S { 0. };
+    for (size_t i = ls; i <= run.last; ++i) {
+        const double dx = M[i].p1[0] - PX.back(), dy = M[i].p1[1] - PY.back(), l = std::sqrt(dx * dx + dy * dy);
+        if (l < 1e-6) continue;
+        PX.push_back(M[i].p1[0]); PY.push_back(M[i].p1[1]); S.push_back(S.back() + l);
+    }
+    if (S.size() < 3) return fb("loop short");
+    const double z0 = m_epos[2], xe = m_epos[0], ye = m_epos[1];
+    if (std::hypot(xe - PX[0], ye - PY[0]) > sp.strappo_loop_close_mm) return fb("open path");
+    const double L_loop = S.back();
+    const double side = M[tag].path_side == 'L' ? 1. : -1.;
+    // point + unit tangent of the loop at arc length s (from the seam start)
+    auto ahead = [&](double s, double &x, double &y, double &tx, double &ty) {
+        s = std::clamp(s, 0., L_loop);
+        size_t k = size_t(std::upper_bound(S.begin(), S.end(), s) - S.begin());
+        k = std::clamp<size_t>(k, 1, S.size() - 1);
+        const double l = S[k] - S[k - 1], u = (s - S[k - 1]) / l;
+        tx = (PX[k] - PX[k - 1]) / l; ty = (PY[k] - PY[k - 1]) / l;
+        x = PX[k - 1] + u * (PX[k] - PX[k - 1]); y = PY[k - 1] + u * (PY[k] - PY[k - 1]);
+    };
+    const double tn = std::tan(sp.strappo_deg * M_PI / 180.);
+    const double y_sep = sp.strappo_y_sep_mm > 0. ? sp.strappo_y_sep_mm : m_cfg.nozzle_d + 0.05;
+    const double y_max = std::max(sp.strappo_y_max_mm, y_sep);
+    const double s_sep = y_sep / tn;
+    const double acc0 = std::min(m_emit_accel > 0. ? m_emit_accel : M[run.last].accel, m_cfg.max_accel);
+    const double v_lift = sp.strappo_lift_speed_mm_s > 0. ? std::min(sp.strappo_lift_speed_mm_s, sp.strappo_speed_mm_s) : sp.strappo_speed_mm_s;
+    const double v_sep_max = std::min(sp.strappo_speed_mm_s, std::sqrt(2. * acc0 * s_sep));   // from rest after the pause
+    const double s_lift0 = s_sep + std::max(sp.strappo_flat_mm, (v_sep_max * v_sep_max - v_lift * v_lift) / (2. * acc0) + 1.);
+    if (s_lift0 + 20. > L_loop) return fb("loop short");
+    // strappo_lift_vertical: along the loop (at the layer) until the head is at rest, then straight up
+    const bool vertical = sp.strappo_lift_vertical > 0.;
+    const double s_rest = s_sep + std::max(sp.strappo_flat_mm, v_sep_max * v_sep_max / (2. * acc0) + 1.);
+    if (vertical && s_rest + 5. > L_loop) return fb("loop short");
+    // where Z starts: after the braking (s_lift0, the speed switch and the helix start) or, strappo_lift_at_sep, at the
+    // separation + strappo_flat_mm while the head still brakes; the lift ramp has its own T / V (the landing keeps ease_*)
+    const double s_z0 = sp.strappo_lift_at_sep > 0. ? std::min(s_lift0, s_sep + sp.strappo_flat_mm) : s_lift0;
+    const double lift_T = sp.strappo_lift_t_s > 0. ? sp.strappo_lift_t_s : sp.ease_t_s;
+    // ---- landing: the gap to the next run in this chunk holds only travels / comments / fan
+    bool lands = next_first < M.size();
+    if (lands)
+        for (size_t i = run.last + 1; i < next_first && lands; ++i)
+            if (!sl_gap_line_ok(*o.g, M[i])) lands = false;
+    if (next_first < M.size() && !lands) ++m_stats.strappo_fallback["(no landing: gap content)"];
+    const double z1 = lands ? M[next_first].p0[2] : z0;
+    const double zs = sl_round(z0 - sp.strappo_press_mm, 4);
+    const double z_top = sl_round(std::max(z0, z1) + sp.exit_hop_mm, 4);
+    const double acc = std::min(m_emit_accel > 0. ? m_emit_accel : M[run.last].accel, m_cfg.max_accel);
+    const double scv = M[run.last].scv, icv = m_lp.mach.icv;
+    auto mk = [&](const double a[3], const double b[3], double F) {
+        Move m;
+        m.type = MoveType::Travel; m.motion = m.has_f = true; m.f = F; m.accel = m.accel_raw = acc; m.scv = scv;
+        const double dx = b[0] - a[0], dy = b[1] - a[1];
+        kinematics(m, dx, dy, 0., std::sqrt(dx * dx + dy * dy), false);   // XY timing (the Z slopes stay below the caps)
+        return m;
+    };
+    // ---- A: wipe, strappo, run-out and lift along the loop; B: the straight travel. Iterate on the A length (the lift
+    //      must end before the end of A) and on the Z plateau (lowered when a piece slope would let a Kalico Z cap slow
+    //      the XY).
+    const double F_A = sp.strappo_speed_mm_s * 60.;
+    double F_B = 0.;
+    if (lands)
+        for (size_t i = run.last + 1; i < next_first; ++i)
+            if (M[i].plan && M[i].motion) F_B = std::max(F_B, M[i].f);
+    F_B = std::min(F_B > 0. ? F_B : sp.exit_speed_mm_s * 60., m_cfg.max_velocity * 60.);
+    double vz_lift = sp.strappo_lift_vz_mm_s > 0. ? sp.strappo_lift_vz_mm_s : sp.ease_vz_mm_s;
+    double A_len = vertical ? s_rest : s_lift0 + 0.35 * std::min(v_lift, 250.) + 15.;
+    const double F_L = v_lift * 60.;
+    const double dest[3] = { lands ? M[next_first].p0[0] : 0., lands ? M[next_first].p0[1] : 0., z1 };
+    if (lands && (dest[0] < m_cfg.bed_min[0] || dest[0] > m_cfg.bed_max[0] || dest[1] < m_cfg.bed_min[1] || dest[1] > m_cfg.bed_max[1]))
+        return fb("bed");
+    // helix lift (strappo_helix_r_max_mm > 0, 2026-11-12): after the strappo the head turns on an arc of at most one turn
+    // towards the material side, rising, and leaves it tangent to the travel; the lift ends on the travel line at the lift
+    // speed if the arc is shorter than the lift. Verified below (speed, Z steps, distance from the bead, tangency); a
+    // stop that fails a check falls back to the lift along the loop.
+    bool helix = sp.strappo_helix_r_max_mm > 0. && !vertical;
+    double L_mult = 1.08, helix_r = 0., helix_phi = 0.;
+    auto helix_fail = [&](const char *why) { ++m_stats.strappo_fallback[std::string("(helix -> loop lift: ") + why + ")"]; helix = false; };
+    for (int attempt = 0; attempt < 14; ++attempt) {
+        const Ease up(z_top - zs, lift_T, vz_lift), down(z_top - z1, sp.ease_t_s, sp.ease_vz_mm_s);
+        const double A_loop = helix ? s_lift0 : A_len;   // the part of A along the loop
+        if (A_loop > L_loop - 2.) return fb("loop short");
+        // A vertices (loop parameter s)
+        std::vector<std::array<double, 3>> A { { xe, ye, zs } };
+        std::vector<double> As { 0. };
+        std::vector<const char *> Atag { nullptr };
+        auto add_A = [&](double s) {
+            double x, y, tx, ty;
+            ahead(s, x, y, tx, ty);
+            const double yo = std::min(y_max, s * tn);
+            A.push_back({ x - side * ty * yo, y + side * tx * yo, zs });
+            As.push_back(s);
+            Atag.push_back(nullptr);
+        };
+        // vertices: the same grid as the helix exit up to s_lift0 (the room check samples the vertices and is at its limit
+        // right after the separation on concentric walls: legs 2026-11-14, 2.83 mm with the helix grid, 2.78 with a grid
+        // spread over the longer braking to rest -> 985 "no room"), then the braking to rest of strappo_lift_vertical
+        const double A_grid = vertical ? std::min(s_lift0, A_loop) : A_loop;
+        const int nA = std::max(2, int(std::ceil(A_grid / sp.strappo_chord_mm)));
+        for (int k = 1; k <= nA; ++k) add_A(A_grid * k / nA);
+        if (A_loop > A_grid + 1e-6) {
+            const int nX = std::max(1, int(std::ceil((A_loop - A_grid) / sp.strappo_chord_mm)));
+            for (int k = 1; k <= nX; ++k) add_A(A_grid + (A_loop - A_grid) * k / nX);
+        }
+        // smallest radius of the loop over A (10 mm windows)
+        double R_min = 1e9;
+        for (double s = 0.; s + 10. <= A_loop + 1e-9; s += 1.) {
+            double x, y, t0x, t0y, t1x, t1y, turn = 0.;
+            ahead(s, x, y, t0x, t0y);
+            for (double u = s + 0.5; u <= s + 10. + 1e-9; u += 0.5) {
+                ahead(u, x, y, t1x, t1y);
+                turn += std::abs(std::atan2(t0x * t1y - t0y * t1x, t0x * t1x + t0y * t1y));
+                t0x = t1x; t0y = t1y;
+            }
+            if (turn > 1e-9) R_min = std::min(R_min, 10. / turn);
+        }
+        // corner seam (R_min below strappo_min_radius_mm) allowed when the separation speed decides; seams above the radius
+        // limit keep the plain rule (stool15h 2026-11-13: gating every seam by speed lost 505 good loops, gained ~400 corners)
+        const bool by_speed = sp.strappo_v_sep_min_mm_s > 0. && R_min < sp.strappo_min_radius_mm;
+        // by speed: the radius floor is lower (the offset path must still be able to follow the loop: R > y_max)
+        if (R_min < (by_speed ? std::max(y_max + 1.5, 5.) : sp.strappo_min_radius_mm)) return fb("radius");
+        // the offset path must go on along the loop: no step backwards and no jump (a sharp / concave corner folds the
+        // offset: flange V13 2026-11-13, R_min 3, the strappo zig-zagged ~5 mm back over the part)
+        if (by_speed) {
+            const size_t nloop = Atag.size();
+            for (size_t k = 1; k < nloop; ++k) {
+                if (Atag[k]) break;
+                double x, y, tx, ty;
+                ahead(0.5 * (As[k - 1] + As[k]), x, y, tx, ty);
+                const double dx = A[k][0] - A[k - 1][0], dy = A[k][1] - A[k - 1][1], ds = As[k] - As[k - 1];
+                if (dx * tx + dy * ty < 0.2 * ds || std::hypot(dx, dy) > 2. * ds + 0.5) return fb("corner: offset folds");
+            }
+        }
+        double hx = 0., hy = 0., step_deg = 0.;
+        if (helix) {
+            const double L_need = v_lift * up.dur() * L_mult + 1.;
+            const auto &a0 = A[A.size() - 2], &S0 = A.back();
+            hx = S0[0] - a0[0]; hy = S0[1] - a0[1];
+            const double hn = std::hypot(hx, hy);
+            hx /= hn; hy /= hn;
+            const double nx = -hy * side, ny = hx * side;   // towards the material side
+            const double r_lo = std::max(1.5, v_lift * v_lift / (0.8 * acc)), r_hi = sp.strappo_helix_r_max_mm;
+            if (r_lo > r_hi) { helix_fail("radius below the curve limit"); continue; }
+            double best_r = 0., best_phi = 0.;
+            if (lands) {
+                for (double r = r_lo; r <= r_hi + 1e-9; r += 0.05) {
+                    const double cx = S0[0] + nx * r, cy = S0[1] + ny * r, dd = std::hypot(dest[0] - cx, dest[1] - cy);
+                    if (dd <= r + 1.) continue;
+                    // tangent point towards dest for a turn of sign `side` (CCW +1)
+                    const double th_t = std::atan2(dest[1] - cy, dest[0] - cx) - side * std::acos(r / dd);
+                    double phi = side * (th_t - std::atan2(S0[1] - cy, S0[0] - cx));
+                    phi = std::fmod(phi, 2. * M_PI); if (phi <= 1e-6) phi += 2. * M_PI;
+                    if (r * phi >= L_need) { best_r = r; best_phi = phi; break; }
+                    if (r * phi > best_r * best_phi) { best_r = r; best_phi = phi; }
+                }
+            } else if (L_need / r_lo <= 2. * M_PI) {
+                best_r = r_lo; best_phi = L_need / r_lo;
+            } else {
+                best_r = std::min(r_hi, L_need / (2. * M_PI)); best_phi = std::min(2. * M_PI, L_need / best_r);
+            }
+            if (best_r <= 0.) { helix_fail("no tangent to the travel"); continue; }
+            helix_r = best_r; helix_phi = best_phi;
+            const double cx = S0[0] + nx * best_r, cy = S0[1] + ny * best_r, ux = S0[0] - cx, uy = S0[1] - cy;
+            const double dphi = std::min(15. * M_PI / 180., sp.strappo_chord_mm / best_r);
+            step_deg = dphi * 180. / M_PI;
+            const int n = std::max(4, int(std::ceil(best_phi / dphi - 1e-9)));
+            for (int j = 1; j <= n; ++j) {
+                const double a = side * best_phi * j / n, c = std::cos(a), s = std::sin(a);
+                A.push_back({ cx + ux * c - uy * s, cy + ux * s + uy * c, zs });
+                As.push_back(s_lift0 + best_r * best_phi * j / n);
+                Atag.push_back("helix");
+            }
+            // the rest of the lift (and, without a landing, the braking) straight on along the exit tangent
+            const double c = std::cos(side * best_phi), s = std::sin(side * best_phi), tx = hx * c - hy * s, ty = hx * s + hy * c;
+            double lt = std::max(0., L_need - best_r * best_phi);
+            if (!lands) lt += v_lift * v_lift / (2. * acc) + 1.;
+            if (lands && lt > 0. && lt > std::hypot(dest[0] - A.back()[0], dest[1] - A.back()[1]) - 2.) { helix_fail("travel too short"); continue; }
+            if (lt > 1e-3) {
+                A.push_back({ A.back()[0] + tx * lt, A.back()[1] + ty * lt, zs });
+                As.push_back(As.back() + lt);
+                Atag.push_back("lift-travel");
+            }
+        }
+        for (const auto &p : A)
+            if (p[0] < m_cfg.bed_min[0] || p[0] > m_cfg.bed_max[0] || p[1] < m_cfg.bed_min[1] || p[1] > m_cfg.bed_max[1]) {
+                if (helix) { helix_fail("bed"); goto next_attempt; }
+                return fb("bed");
+            }
+        {
+        // XY plan of A (+ B)
+        std::vector<Move> ch;
+        for (size_t k = 1; k < A.size(); ++k) ch.push_back(mk(A[k - 1].data(), A[k].data(), !vertical && As[k] > s_lift0 ? F_L : F_A));
+        bool hasB = false;
+        double FB = F_B;
+        double t_up = 0., t_B = 0.;   // strappo_lift_vertical: the straight Z up and the travel, each from rest
+        if (lands && std::hypot(dest[0] - A.back()[0], dest[1] - A.back()[1]) > 1e-3) {
+            if (vertical) {
+                std::vector<Move> chB { mk(A.back().data(), dest, FB) };
+                sl_plan_chain(chB, icv);
+                t_B = chB.back().t1;
+            } else
+                ch.push_back(mk(A.back().data(), dest, FB));
+            hasB = true;
+        }
+        sl_plan_chain(ch, icv);   // vertical: A ends at rest (the next move is the straight Z)
+        if (by_speed) {   // a corner before the separation brakes the head: the separation must stay fast
+            size_t ks = 0;
+            while (ks < As.size() && As[ks] < s_sep) ++ks;
+            const double vs = ks > 0 && ks <= ch.size() ? ch[ks - 1].v1 : 0.;
+            if (vs < sp.strappo_v_sep_min_mm_s) return fb("separation speed");
+        }
+        // the lift: from the vertex at s_z0 (s_lift0, or the separation with strappo_lift_at_sep), ending before the end of A
+        double t_l0 = 0.;
+        if (!vertical) {
+            size_t kl = 0;
+            while (kl < As.size() && As[kl] < s_z0) ++kl;
+            if (kl >= As.size()) { if (helix) L_mult *= 1.15; else A_len += 20.; continue; }
+            t_l0 = kl == 0 ? 0. : ch[kl - 1].t1;
+            const double tA_end = ch[A.size() - 2].t1;
+            if (t_l0 + up.dur() > tA_end - 0.01) { if (helix) L_mult *= 1.15; else A_len += 20.; continue; }
+        }
+        // pieces with Z: an A piece is subdivided where it outlasts ease_piece_s while Z moves
+        std::vector<StrappoPlan::Piece> P;
+        std::vector<double> Pt;   // plan time at the end of each piece
+        std::vector<double> Pa;   // loop arc length at the end of each piece (-1: helix / straight lift, off the loop)
+        bool slope_bad = false;
+        auto check = [&](const double a[3], const double b[3], const Move &plan_m) {
+            const double dz = std::abs(b[2] - a[2]);
+            if (dz < 1e-9) return;
+            const double L = std::sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + dz * dz);
+            const double vmax = std::max({ plan_m.v0, plan_m.vc, plan_m.v1 });
+            if (m_lp.mach.z_max_v * L / dz < vmax * (1. - 1e-3)) slope_bad = true;
+            if (plan_m.ta + plan_m.td > 1e-9 && m_lp.mach.z_max_a * L / dz < plan_m.a * (1. - 1e-3)) slope_bad = true;
+        };
+        double prev[3] = { xe, ye, zs };
+        double v_zmin = 1e9;   // lowest planned XY speed while Z moves
+        if (vertical) {
+            // A at the layer (braking to rest along the loop), then ONE straight G1 Z up at machine.z_max_v: Kalico's own
+            // trapezoid at max_z_accel
+            for (size_t k = 1; k < A.size(); ++k) {
+                const double q[3] = { sl_round(A[k][0], 4), sl_round(A[k][1], 4), zs };
+                P.push_back({ { q[0], q[1], q[2] }, F_A, As[k] < s_sep ? "wipe" : "strappo" });
+                Pt.push_back(ch[k - 1].t1);
+                Pa.push_back(As[k]);
+                for (int c = 0; c < 3; ++c) prev[c] = q[c];
+            }
+            const double h = z_top - zs, vz = m_lp.mach.z_max_v, az = m_lp.mach.z_max_a;
+            t_up = h >= vz * vz / az ? h / vz + vz / az : 2. * std::sqrt(h / az);
+            P.push_back({ { prev[0], prev[1], z_top }, vz * 60., "lift" });
+            Pt.push_back(ch.back().t1 + t_up);
+            Pa.push_back(-1.);
+            prev[2] = z_top;
+        }
+        for (size_t k = 1; !vertical && k < A.size(); ++k) {
+            const Move &m = ch[k - 1];
+            const double dur = m.t1 - m.t0;
+            const bool zmov = m.t1 > t_l0 + 1e-9 && m.t0 < t_l0 + up.dur() - 1e-9;
+            if (zmov) v_zmin = std::min(v_zmin, std::min(m.v0, m.v1) > 0. ? std::min(m.v0, m.v1) : m.vc);
+            const int nsub = zmov ? std::max(1, int(std::ceil(dur / sp.ease_piece_s - 1e-9))) : 1;
+            for (int j = 1; j <= nsub; ++j) {
+                const double tau = dur * j / nsub, f = m.L > 0. ? sl_s_at(m, tau) / m.L : 1.;
+                double q[3] = { sl_round(A[k - 1][0] + f * (A[k][0] - A[k - 1][0]), 4), sl_round(A[k - 1][1] + f * (A[k][1] - A[k - 1][1]), 4),
+                                sl_round(zs + up.z(m.t0 + tau - t_l0), 4) };
+                check(prev, q, m);
+                const char *tg = Atag[k] ? (std::strcmp(Atag[k], "lift-travel") == 0 && q[2] >= z_top ? "runout" : Atag[k])
+                                         : As[k] < s_sep ? "wipe" : (q[2] > zs ? (q[2] < z_top ? "lift" : "runout") : "strappo");
+                P.push_back({ { q[0], q[1], q[2] }, As[k] > s_lift0 ? F_L : F_A, tg });
+                Pt.push_back(m.t0 + tau);
+                Pa.push_back(Atag[k] ? -1. : As[k - 1] + f * (As[k] - As[k - 1]));
+                for (int c = 0; c < 3; ++c) prev[c] = q[c];
+            }
+        }
+        if (std::abs(prev[2] - z_top) > 1e-4) { if (helix) L_mult *= 1.15; else A_len += 20.; continue; }
+        if (slope_bad) { vz_lift *= 0.8; if (vz_lift < 1.) return fb("z caps"); continue; }
+        // corners allowed: after the separation the low face, still following the loop with its offset, must not come
+        // back within y_sep of where the hair is rooted: the wiped part of the loop (s < s_sep) and the seam (last 5 mm).
+        // A corner can turn the offset path back towards it; the rest of the path (the loop ahead, a spliced inner wall /
+        // infill one spacing away) is the material side the strappo is meant to cross (diag V13 2026-11-13: checking the
+        // whole path rejected 1050 stops, the good ones included).
+        if (by_speed)
+            for (size_t i = 0; i < P.size(); ++i) {
+                if (Pa[i] < s_sep + 0.5 || P[i].p[2] >= z0 + 0.5) continue;
+                double dmin = 1e9;
+                for (size_t j = 1; j < PX.size(); ++j) {
+                    if (S[j - 1] > s_sep && S[j] < L_loop - 5.) continue;
+                    const double ax = PX[j - 1], ay = PY[j - 1], bx = PX[j] - ax, by = PY[j] - ay, l2 = bx * bx + by * by;
+                    const double u = l2 > 0. ? std::clamp(((P[i].p[0] - ax) * bx + (P[i].p[1] - ay) * by) / l2, 0., 1.) : 0.;
+                    dmin = std::min(dmin, std::hypot(P[i].p[0] - ax - u * bx, P[i].p[1] - ay - u * by));
+                }
+                if (dmin < y_sep - 0.05) return fb("corner: back over the bead");
+            }
+        // checks of the lift: Z velocity steps between pieces (<= 1 mm/s), and for the helix: no XY slowdown while Z
+        // moves, the low face never back over the bead it left, tangent to the travel
+        {
+            double vz_prev = 0., dvz = 0.;
+            for (size_t i = 0; i < P.size(); ++i) {
+                const double z_a = i ? P[i - 1].p[2] : zs, t_a = i ? Pt[i - 1] : 0., dt = Pt[i] - t_a;
+                const double vz = dt > 1e-9 ? (P[i].p[2] - z_a) / dt : 0.;
+                dvz = std::max(dvz, std::abs(vz - vz_prev)); vz_prev = vz;
+            }
+            dvz = std::max(dvz, std::abs(vz_prev));
+            const char *bad = !vertical && dvz > 1.0 + 1e-9 ? "Z step" : nullptr;
+            if (helix && !bad && v_zmin < 0.95 * v_lift) bad = "XY slowdown";
+            if (helix && !bad) {
+                for (const StrappoPlan::Piece &q : P) {
+                    if ((std::strcmp(q.tag, "helix") && std::strcmp(q.tag, "lift-travel")) || q.p[2] >= z0 + 0.5) continue;
+                    double dmin = 1e9;
+                    for (size_t j = 1; j < PX.size(); ++j) {
+                        const double ax = PX[j - 1], ay = PY[j - 1], bx = PX[j] - ax, by = PY[j] - ay, l2 = bx * bx + by * by;
+                        const double u = l2 > 0. ? std::clamp(((q.p[0] - ax) * bx + (q.p[1] - ay) * by) / l2, 0., 1.) : 0.;
+                        dmin = std::min(dmin, std::hypot(q.p[0] - ax - u * bx, q.p[1] - ay - u * by));
+                    }
+                    if (dmin < y_sep - 1e-3) { bad = "back over the bead"; break; }
+                }
+            }
+            if (helix && !bad && hasB) {
+                const auto &e0 = A[A.size() - 2], &e1 = A.back();
+                const double ax = e1[0] - e0[0], ay = e1[1] - e0[1], bx = dest[0] - e1[0], by = dest[1] - e1[1];
+                const double ang = std::abs(std::atan2(ax * by - ay * bx, ax * bx + ay * by)) * 180. / M_PI;
+                if (ang > step_deg + 1.) bad = "not tangent to the travel";
+            }
+            if (bad) {
+                if (helix) { helix_fail(bad); continue; }
+                return fb(bad);
+            }
+        }
+        // room: no other bead of this layer within the face radius after the separation while the face is still low
+        // (< 0.5 mm above the layer: the eased lift needs ~0.16 s, ~30 mm of path, to get there)
+        {
+            const double lim = sp.strappo_face_r_mm + 0.5 * (m_cfg.nozzle_d + 0.1);
+            for (size_t i = 0; i < ls; ++i) {
+                const Move &e = M[i];
+                if (e.type != MoveType::Extrude || std::abs(e.p1[2] - z0) > 1e-3) continue;
+                const double ax = e.p0[0], ay = e.p0[1], bx = e.p1[0] - ax, by = e.p1[1] - ay, l2 = bx * bx + by * by;
+                for (const StrappoPlan::Piece &q : P) {
+                    if (std::strcmp(q.tag, "wipe") == 0 || q.p[2] >= z0 + 0.5) continue;
+                    const double u = l2 > 0. ? std::clamp(((q.p[0] - ax) * bx + (q.p[1] - ay) * by) / l2, 0., 1.) : 0.;
+                    if (std::hypot(q.p[0] - ax - u * bx, q.p[1] - ay - u * by) < lim) {
+                        if (helix) { helix_fail("no room"); goto next_attempt; }
+                        return fb("no room");
+                    }
+                }
+            }
+        }
+        // travel at the hop height to above the restart point, then the eased descent straight down onto it: a landing
+        // laid along the travel kept the face < 0.5 mm above the layer over its last ~30 mm (audit, 2026-11-12); the Z
+        // vibration only depends on vz(t), the same Hann ramp (Kalico follows it within max_z_accel: peak pi V / 2T = 68)
+        if (hasB) {
+            P.push_back({ { dest[0], dest[1], z_top }, FB, "travel" });
+            const std::vector<double> kn = down.knots(sp.ease_piece_s);
+            double tp = 0., zp = z_top;
+            for (size_t j = 0; j < kn.size(); ++j) {
+                const double z = j + 1 == kn.size() ? z1 : sl_round(z_top - down.z(kn[j]), 4);
+                const double F = std::max(0.6, sl_round((zp - z) / (kn[j] - tp) * 60., 2));
+                if (zp - z > 1e-9) P.push_back({ { dest[0], dest[1], z }, F, "land" });
+                tp = kn[j]; zp = z;
+            }
+        }
+        xp.pieces = std::move(P);
+        xp.t = std::move(Pt);
+        xp.press = z0 - zs; xp.z0 = z0; xp.z_top = z_top; xp.z1 = z1; xp.lands = hasB;
+        xp.theta = sp.strappo_deg; xp.y_sep = y_sep; xp.s_sep = s_sep; xp.R_min = R_min;
+        xp.helix_r = helix ? helix_r : 0.; xp.helix_deg = helix ? helix_phi * 180. / M_PI : 0.;
+        size_t ks = 0;
+        while (ks < As.size() && As[ks] < s_sep) ++ks;
+        xp.v_sep = ks > 0 && ks <= ch.size() ? ch[ks - 1].v1 : 0.;
+        xp.t_total = ch.back().t1 + t_up + t_B + (hasB ? down.dur() : 0.);
+        m_exit_ref = M[run.last];
+        if (helix) ++m_stats.strappo_helix;
+        if (vertical) ++m_stats.strappo_vertical;
+        return true;
+        }
+    next_attempt:;
+    }
+    return fb("no convergence");
+}
+
+// Screw reverse after the separation (stop.strappo_reverse_mm3, see StopParams): E per piece (<= 0) over the window from
+// the separation (the first piece after the wipe) to the end of the lift (before "runout" / "travel" / "land"). Reverse per
+// mm r_i: at every junction |r_i - r_(i-1)| <= 0.5 icv / v (v = the larger planned mean speed of the two pieces: Klipper's
+// extruder corner limit would brake the head otherwise), r_i <= 0.9 e_acc / ACCEL (no acceleration cut), back to 0 at
+// the window end. The shortest window prefix holding V is used (the reverse as early as possible), scaled down to V.
+// Returns the reversed volume (< V when the window is too short).
+double PelletScrewLaw::strappo_reverse_profile(const StrappoPlan &xp, double V, std::vector<double> &E) const
+{
+    const size_t n = xp.pieces.size(), m = std::min(n, xp.t.size());
+    E.assign(n, 0.);
+    size_t i0 = 0;
+    while (i0 < m && std::strcmp(xp.pieces[i0].tag, "wipe") == 0) ++i0;
+    size_t i1 = i0;
+    while (i1 < m && std::strcmp(xp.pieces[i1].tag, "runout") != 0 && std::strcmp(xp.pieces[i1].tag, "travel") != 0 &&
+           std::strcmp(xp.pieces[i1].tag, "land") != 0) ++i1;
+    if (!(V > 0.) || i0 >= i1) return 0.;
+    // lengths and mean planned speeds of the pieces [0, m)
+    std::vector<double> L(m), v(m);
+    double prev[3] = { m_epos[0], m_epos[1], m_epos[2] };
+    for (size_t i = 0; i < m; ++i) {
+        const double *p = xp.pieces[i].p;
+        L[i] = std::sqrt((p[0] - prev[0]) * (p[0] - prev[0]) + (p[1] - prev[1]) * (p[1] - prev[1]) + (p[2] - prev[2]) * (p[2] - prev[2]));
+        const double dt = xp.t[i] - (i ? xp.t[i - 1] : 0.);
+        v[i] = dt > 1e-9 ? L[i] / dt : xp.pieces[i].F / 60.;
+        for (int c = 0; c < 3; ++c) prev[c] = p[c];
+    }
+    const double accel = std::max(1., std::min(m_emit_accel, m_cfg.max_accel));
+    const double cap = 0.9 * std::min(m_lp.mach.e_acc / accel, m_cfg.e_max_v / std::max(1., m_cfg.max_velocity));
+    auto dr = [&](size_t i) {   // junction into piece i (i == m: after the last piece)
+        const double va = i ? v[i - 1] : v[0], vb = i < m ? v[i] : v[m - 1];
+        return 0.5 * m_lp.mach.icv / std::max(std::max(va, vb), 1.);
+    };
+    std::vector<double> up(m, 0.), dn(m, 0.), r(m, 0.);
+    for (size_t i = i0; i < i1; ++i) up[i] = std::min(cap, (i > i0 ? up[i - 1] : 0.) + dr(i));
+    double Vk = 0.;
+    size_t k = i0 + 1;
+    for (; k <= i1; ++k) {   // window [i0, k): r = 0 from piece k on
+        for (size_t i = k; i-- > i0;) dn[i] = std::min(cap, (i + 1 < k ? dn[i + 1] : 0.) + dr(i + 1));
+        Vk = 0.;
+        for (size_t i = i0; i < k; ++i) { r[i] = std::min(up[i], dn[i]); Vk += r[i] * L[i]; }
+        if (Vk >= V) break;
+    }
+    if (k > i1) k = i1;
+    if (!(Vk > 0.)) return 0.;
+    const double s = std::min(1., V / Vk);
+    double err = 0., done = 0.;
+    for (size_t i = i0; i < k; ++i) {   // 5 decimals, error diffusion
+        const double want = s * r[i] * L[i] + err, e = sl_round(want, 5);
+        err = want - e;
+        E[i] = -e; done += e;
+    }
+    return done;
+}
+
+void PelletScrewLaw::put_strappo(Out &o, const StrappoPlan &xp, double V_rev)
+{
+    o.put(strfmt(";_ERS_EXIT strappo theta=%g y_sep=%.2f s_sep=%.1f v_sep=%.0f R_min=%.0f press=%.3f hop_z=%.3f lands=%d t=%.3f helix_r=%.2f helix_deg=%.0f",
+                 xp.theta, xp.y_sep, xp.s_sep, xp.v_sep, std::min(xp.R_min, 9999.), xp.press, xp.z_top, xp.lands ? 1 : 0, xp.t_total,
+                 xp.helix_r, xp.helix_deg));
+    std::vector<double> E;
+    const double V_done = V_rev > 0. ? strappo_reverse_profile(xp, V_rev, E) : 0.;
+    if (V_done > 0.) {
+        o.put(strfmt(";_ERS_EXIT strappo reverse %.3f mm3 (requested %g)", V_done, V_rev));
+        m_pending_comp += m_lp.mach.eta * V_done;   // delivered back at the next restart, as the pause reverse
+        ++m_stats.strappo_reverses; m_stats.strappo_reverse_mm3 += V_done;
+        if (V_done < V_rev - 1e-4) ++m_stats.strappo_reverse_short;
+    }
+    for (size_t i = 0; i < xp.pieces.size(); ++i) {
+        const StrappoPlan::Piece &p = xp.pieces[i];
+        const double F = sl_round(p.F, 2), e = i < E.size() ? E[i] : 0.;
+        std::string t = p.p[0] == m_epos[0] && p.p[1] == m_epos[1] ? std::string("G1") : strfmt("G1 X%.4f Y%.4f", p.p[0], p.p[1]);
+        if (p.p[2] != m_epos[2]) t += strfmt(" Z%.4f", p.p[2]);
+        if (e < 0.) t += strfmt(" E%.5f", e);
+        if (F != m_emit_f) t += strfmt(" F%.2f", F);
+        put_exit_move(o, p.p, F, t + " ;_ERS_EXIT " + p.tag + (e < 0. ? " reverse" : ""), e);
+    }
+    ++m_stats.strappo;
+    if (xp.lands) { ++m_stats.strappo_landed; m_gap_skip = true; }
+    else { m_exit_lifted = true; m_exit_z0 = xp.z0; m_exit_zhop = m_epos[2]; }
+}
+
+void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, const ScrewLaw::Run &run, size_t next_first)
 {
     using namespace ScrewLaw;
     const MachineParams &mp = m_lp.mach;
@@ -2641,7 +3550,8 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
             const RestartInfo &ri = pr.rinfo;
             s += strfmt(" x_s=%.17g x_s_by=%s e_c=%.17g fit=%d", ri.x_s, ri.x_s_by, ri.e_c, ri.fit ? 1 : 0);
             const std::string by = ri.x_s_by;
-            ++(by == "cap_A" ? m_stats.xs_cap_A : by == "fG1" ? m_stats.xs_fG1 : by == "eonly" ? m_stats.xs_eonly : m_stats.xs_formula);
+            ++(by == "cap_A" ? m_stats.xs_cap_A : by == "fG1" ? m_stats.xs_fG1 : by == "eonly" ? m_stats.xs_eonly :
+              by == "knob" ? m_stats.xs_knob : m_stats.xs_formula);
             if (ri.fit) ++m_stats.fits;
             else if (ri.e_c < std::max(A, mp.q_max / (eta * std::min(prm.v_c, v))) - 1e-12) ++m_stats.creep_capped;
         }
@@ -2649,11 +3559,37 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
         o.put(s);
     }
     ++m_stats.law_restarts;
-    lay_block(o, path, R, A, true, 0.);
+    lay_block(o, path, R, A, true, 0., std::max(0., (En.empty() ? L : s_E) - mp.l_stand));
     if (m_emit_accel != path.cur().accel_raw) put_accel(o, path.cur().accel_raw);
     // ---- middle (input E/mm) and END
     const bool has_end = !En.empty();
-    lay_plain(o, path, has_end ? path.snap(s_E) : L);
+    // the cut between the input E/mm part and the END on a vertex when the vertex bound needs it (2026-11-08: a 0.1 mm first taper
+    // piece next to a vertex braked the head from ~195 to ~75 mm/s at the start of the slowdown); the END keeps its nominal
+    // boundaries (s_E), only its first piece starts at the cut
+    double s_endcut = has_end ? path.snap(s_E) : L, s_nom_E = s_E;
+    std::vector<Segment> En_l = En;
+    if (has_end) {
+        size_t j0 = En_l.size();   // the first moving END segment
+        for (size_t j = 0; j < En_l.size(); ++j) if (En_l[j].L >= mp.l_stand && En_l[j].dt > 0.) { j0 = j; break; }
+        if (j0 < En_l.size()) {
+            Segment &q0 = En_l[j0];
+            const double v0 = q0.L / q0.dt;
+            const double c = vertex_cut(path, s_E, v0, path.s, s_E + q0.L - mp.l_stand);
+            if (c < s_E) {
+                // back: the stretch [c, s_E] joins the first END segment with the input E/mm at its speed (a plain stretch of the
+                // first piece cut its E/mm by up to ~60 %, extruder ICV; a 0.2 mm split piece after a vertex braked the head to
+                // ~130 mm/s, a 0.001 mm one to ~8 mm/s)
+                auto it = std::upper_bound(path.S.begin(), path.S.end(), c);
+                const size_t k = std::min(path.P.size() - 1, size_t(std::max<std::ptrdiff_t>(0, (it - path.S.begin()) - 1)));
+                const Move &mv = (*path.M)[path.P[k]];
+                const double d = s_E - c, e_in = mv.L > 0. ? mv.e / mv.L : q0.E / q0.L;
+                q0.L += d; q0.E += d * e_in; q0.dt += d / v0;
+                s_nom_E = c;
+            }
+            if (c != s_E) { s_endcut = c; ++m_stats.vertex_snaps; }
+        }
+    }
+    lay_plain(o, path, s_endcut);
     if (has_end) {
         std::string s = strfmt(";_ERS_LAW end v=%.17g A=%.17g k_e=%.17g wall=%d plan=%s L_avail=%.17g L_end=%.17g layer=%d",
                                v_e, A_e, k_e, wall ? 1 : 0, run_plan_name(pr.plan), L - pr.L_fast, pr.L_end, run.layer);
@@ -2667,11 +3603,19 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
         if (m_dump) log_line(s.substr(1));
         o.put(s);
         ++m_stats.law_ends; ++m_stats.ends;
-        lay_block(o, path, En, A_e, false, s_E);
+        lay_block(o, path, En_l, A_e, false, s_nom_E);
     }
     lay_plain(o, path, L);   // nothing left normally (rounding)
     if (!m_piece.empty()) m_piece.back().run_end = true;
-    // ---- pause (+ screw reverse on layers >= 2)
+    // ---- pause (+ screw reverse on layers >= 2) (+ strappo press at its end); stop of the run's object (object_overrides)
+    const StopParams stop_base = m_lp.stop;
+    if (M[run.last].obj >= 0 && !m_lp.stop_by_object.empty()) {
+        const std::string &name = m_objects[size_t(M[run.last].obj)];
+        for (const auto &so : m_lp.stop_by_object)
+            if (name.find(so.first) != std::string::npos) { m_lp.stop = so.second; break; }
+    }
+    StrappoPlan xp;
+    const bool strappo = has_end && m_lp.stop.strappo_deg > 0. && plan_strappo(o, M, run, next_first, xp);
     if (has_end) {
         double rest = mp.pause_s;
         const Move &ml = M[run.last];
@@ -2702,6 +3646,8 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
                             << " s: the pause is extended to the reverse (" << loc() << ")");
             }
         }
+        const double t_press = strappo && xp.press > 0. ? std::clamp(0.8 * rest, 0.05, 0.25) : 0.;
+        if (t_press > 0.) rest = std::max(0., rest - t_press);
         const int P = int(std::lround(rest * 1000.));
         if (P >= 1) {
             Move mv;
@@ -2713,15 +3659,59 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
             push_move(std::move(mv), "pause");
             ++m_stats.pauses;
         }
+        if (t_press > 0.) {   // the face pressed into the bead at the end of the pause (slow: no Z velocity step)
+            m_exit_ref = ml;
+            const double p1[3] = { m_epos[0], m_epos[1], sl_round(m_epos[2] - xp.press, 4) };
+            const double F = sl_round(xp.press / t_press * 60., 2);
+            put_exit_move(o, p1, F, strfmt("G1 Z%.4f F%.2f ;_ERS_EXIT press %.3f mm", p1[2], F, xp.press));
+        }
     }
-    if (m_lp.stop.exit_mm > 0. && has_end) put_exit(o, M, run);   // fast_trunc (no END, no pause): no exit either
+    if (strappo) put_strappo(o, xp, run.layer >= 2 ? m_lp.stop.strappo_reverse_mm3 : 0.);
+    else if (m_lp.stop.exit_mm > 0. && has_end) put_exit(o, M, run);   // fast_trunc (no END, no pause): no exit either
     if (m_emit_accel != M[run.last].accel_raw) put_accel(o, M[run.last].accel_raw);
+    m_lp.stop = stop_base;
 }
 
 // Stop exit (StopParams): lift exit_hop_mm, then exit_mm forward along the direction of the last moving extrusion of
-// the run (shortened to stay inside the printable area), at the current ACCEL; back down to the layer Z only when the
-// next input motion of the chunk does not move Z (the slicer travel normally lifts / lands by itself: needs_lift is
-// forced with the law). Timed like every emitted move (the stop time of the next restart includes it).
+// the run (shortened to stay inside the printable area), at the current ACCEL. The head then STAYS lifted over the
+// input moves of the gap (m_exit_lifted, see put_verbatim): the slicer travel normally lifts / lands by itself
+// (needs_lift is forced with the law) and from its first Z move on its Z is the real one; if the next run comes first
+// (a short flat travel or a dwell only), exit_down() lands at the layer Z right before it. Landing at once instead let a
+// short flat input travel after the run end (Orca wipe_on_loops: ~0.2 x nozzle inwards) bring the head back over the
+// part at the layer Z (stool slab 2026-10-30). Timed like every emitted move (the stop time of the next restart includes it).
+void PelletScrewLaw::put_exit_move(Out &o, const double p1[3], const std::string &txt)
+{
+    put_exit_move(o, p1, sl_round(m_lp.stop.exit_speed_mm_s * 60., 2), txt);
+}
+
+void PelletScrewLaw::put_exit_move(Out &o, const double p1[3], double F, const std::string &txt, double e)
+{
+    using namespace ScrewLaw;
+    Move mv;
+    mv.role = m_exit_ref.role; mv.layer = m_exit_ref.layer; mv.scv = m_exit_ref.scv;
+    mv.accel_raw = m_emit_accel; mv.accel = std::min(m_emit_accel, m_cfg.max_accel);
+    for (int c = 0; c < 3; ++c) { mv.p0[c] = m_epos[c]; mv.p1[c] = p1[c]; }
+    mv.type = e < 0. ? MoveType::Retract : p1[2] != m_epos[2] ? MoveType::ZMove : MoveType::Travel;
+    mv.motion = mv.has_f = true; mv.f = F; mv.e = e;
+    const double ddx = mv.p1[0] - mv.p0[0], ddy = mv.p1[1] - mv.p0[1], ddz = mv.p1[2] - mv.p0[2];
+    kinematics(mv, ddx, ddy, ddz, std::sqrt(ddx * ddx + ddy * ddy), false);
+    mv.line = m_out_line + o.lines;
+    o.put(txt);
+    m_emit_f = F;
+    for (int c = 0; c < 3; ++c) m_epos[c] = mv.p1[c];
+    push_move(std::move(mv), e < 0. ? "strappo reverse" : "stop exit");
+    ++m_stats.law_lines;
+}
+
+void PelletScrewLaw::exit_down(Out &o)
+{
+    if (!m_exit_lifted) return;
+    m_exit_lifted = false;
+    const double p1[3] = { m_epos[0], m_epos[1], m_exit_z0 };
+    put_exit_move(o, p1, strfmt("G1 Z%.3f F%.2f ;_ERS_EXIT down", m_exit_z0, sl_round(m_lp.stop.exit_speed_mm_s * 60., 2)));
+    ++m_stats.exit_downs;
+}
+
 void PelletScrewLaw::put_exit(Out &o, const std::vector<ScrewLaw::Move> &M, const ScrewLaw::Run &run)
 {
     using namespace ScrewLaw;
@@ -2740,45 +3730,20 @@ void PelletScrewLaw::put_exit(Out &o, const std::vector<ScrewLaw::Move> &M, cons
         if (d < -1e-12) len = std::min(len, (m_cfg.bed_min[c] - p) / d);
     }
     const double z0 = m_epos[2], F = sl_round(sp.exit_speed_mm_s * 60., 2);
-    const Move &ml = M[run.last];
-    auto put = [&](const double p1[3], const std::string &txt) {
-        Move mv;
-        mv.role = ml.role; mv.layer = ml.layer; mv.scv = ml.scv;
-        mv.accel_raw = m_emit_accel; mv.accel = std::min(m_emit_accel, m_cfg.max_accel);
-        for (int c = 0; c < 3; ++c) { mv.p0[c] = m_epos[c]; mv.p1[c] = p1[c]; }
-        mv.type = p1[2] != m_epos[2] ? MoveType::ZMove : MoveType::Travel;
-        mv.motion = mv.has_f = true; mv.f = F;
-        const double ddx = mv.p1[0] - mv.p0[0], ddy = mv.p1[1] - mv.p0[1], ddz = mv.p1[2] - mv.p0[2];
-        kinematics(mv, ddx, ddy, ddz, std::sqrt(ddx * ddx + ddy * ddy), false);
-        mv.line = m_out_line + o.lines;
-        o.put(txt);
-        m_emit_f = F;
-        for (int c = 0; c < 3; ++c) m_epos[c] = mv.p1[c];
-        push_move(std::move(mv), "stop exit");
-        ++m_stats.law_lines;
-    };
+    m_exit_ref = M[run.last];
     const bool hop = sp.exit_hop_mm > 0.;
     if (hop) {
         const double p1[3] = { m_epos[0], m_epos[1], sl_round(z0 + sp.exit_hop_mm, 3) };
-        put(p1, strfmt("G1 Z%.3f F%.2f ;_ERS_EXIT hop", p1[2], F));
+        put_exit_move(o, p1, strfmt("G1 Z%.3f F%.2f ;_ERS_EXIT hop", p1[2], F));
     }
     if (len >= 0.5) {
         const double p1[3] = { sl_round(m_epos[0] + dx * len, 4), sl_round(m_epos[1] + dy * len, 4), m_epos[2] };
-        put(p1, strfmt("G1 X%.4f Y%.4f F%.2f ;_ERS_EXIT forward %.2f mm", p1[0], p1[1], F, len));
+        put_exit_move(o, p1, strfmt("G1 X%.4f Y%.4f F%.2f ;_ERS_EXIT forward %.2f mm", p1[0], p1[1], F, len));
     }
-    if (hop) {   // the slicer travel normally lifts by itself; otherwise come back to the layer Z
-        bool any_motion = false, next_sets_z = false;
-        for (size_t i = run.last + 1; i < M.size(); ++i) {
-            const Move &m = M[i];
-            if (!m.motion || !m.plan || m.eonly) continue;
-            any_motion = true;
-            next_sets_z = m.p1[2] != m.p0[2];
-            break;
-        }
-        if (any_motion && !next_sets_z) {
-            const double p1[3] = { m_epos[0], m_epos[1], z0 };
-            put(p1, strfmt("G1 Z%.3f F%.2f ;_ERS_EXIT down", z0, F));
-        }
+    if (hop) {
+        m_exit_lifted = true;
+        m_exit_z0 = z0;
+        m_exit_zhop = m_epos[2];
     }
     ++m_stats.exits;
 }
@@ -2801,12 +3766,17 @@ std::string PelletScrewLaw::emit_chunk(const std::string &g)
     o.s.reserve(g.size() + g.size() / 4 + 4096);
     if (!M.empty() && M.front().eol == 2) o.eol = "\r\n";
     for (int c = 0; c < 3; ++c) m_epos[c] = pos0[c];
+    if (m_exit_lifted) m_epos[2] = m_exit_zhop;   // exit of the previous chunk not landed yet
     size_t cur = 0;
-    for (const Run &run : m_runs) {
+    for (size_t r = 0; r < m_runs.size(); ++r) {
+        const Run &run = m_runs[r];
         for (; cur < run.first; ++cur) put_verbatim(o, M[cur], long(cur) == m_origin_idx);
-        emit_run(o, M, run);
+        m_gap_skip = false;
+        exit_down(o);   // still lifted from the previous stop exit: land at the layer Z on the restart point
+        emit_run(o, M, run, r + 1 < m_runs.size() ? m_runs[r + 1].first : size_t(-1));
         cur = run.last + 1;
     }
+    m_gap_skip = false;   // (the last run of the chunk has no landing)
     for (; cur < M.size(); ++cur) put_verbatim(o, M[cur], long(cur) == m_origin_idx);
     time_piece();
     m_out_line += o.lines;
@@ -2892,15 +3862,18 @@ void PelletScrewLaw::log_stats() const
     if (m_mode == ScrewLaw::StageMode::Emit)
         os << " | EMIT: restarts=" << s.law_restarts << " ends=" << s.law_ends << " law lines=" << s.law_lines << " (standing "
            << s.standing_lines << ") split=" << s.split_lines << " verbatim run moves=" << s.verbatim_run_moves << " ACCEL lines="
-           << s.accel_lines << " F restores=" << s.f_restores << " pauses=" << s.pauses << " exits=" << s.exits << " user pauses=" << s.user_pauses << " reverses=" << s.reverses
+           << s.accel_lines << " F restores=" << s.f_restores << " pauses=" << s.pauses << " exits=" << s.exits << " (downs " << s.exit_downs << ", lifted input moves " << s.exit_lifted_moves << ") user pauses=" << s.user_pauses << " reverses=" << s.reverses
            << " (pause extended " << s.pause_extended << ") compensated restarts=" << s.comp_applied
            << strfmt(" (%.1f mm3)", s.comp_mm3) << " tail speed cuts=" << s.tail_speed_cuts << " tail fits=" << s.tail_fits << " (fallbacks " << s.tail_fit_fallbacks << ")"
-           << " tiny pieces skipped=" << s.tiny_skipped << " fine-XY lines=" << s.fine_xy
+           << " tiny pieces skipped=" << s.tiny_skipped << " fine-XY lines=" << s.fine_xy << " vertex snaps=" << s.vertex_snaps
+           << " strappo exits=" << s.strappo << " (helix " << s.strappo_helix << ", vertical " << s.strappo_vertical << ", landed " << s.strappo_landed
+           << ", reverse " << s.strappo_reverses << strfmt(" %.1f mm3", s.strappo_reverse_mm3) << " short " << s.strappo_reverse_short
+           << ", gap lines replaced " << s.gap_skipped << ", fallbacks" << [&] { std::string f; for (const auto &kv : s.strappo_fallback) f += " " + kv.first + ":" + std::to_string(kv.second); return f.empty() ? std::string(" none") : f; }() << ")"
            << strfmt(" | run E in %.1f out %.1f mm3 (%+.1f) | emitter %.2f s", s.E_runs_in, s.E_runs_out, s.E_runs_out - s.E_runs_in,
                      s.law_time);
     if (m_mode == ScrewLaw::StageMode::Emit && m_lp.coef.general)
-        os << " | law_general: anchor by formula/cap_A/fG1/eonly " << s.xs_formula << "/" << s.xs_cap_A << "/" << s.xs_fG1 << "/"
-           << s.xs_eonly << ", fit_total " << s.fits << ", creep capped " << s.creep_capped << " | END coast stop floor_abs/floor_rel/T_cmax "
+        os << " | law_general: anchor by formula/knob/cap_A/fG1/eonly " << s.xs_formula << "/" << s.xs_knob << "/" << s.xs_cap_A << "/"
+           << s.xs_fG1 << "/" << s.xs_eonly << ", fit_total " << s.fits << ", creep capped " << s.creep_capped << " | END coast stop floor_abs/floor_rel/T_cmax "
            << s.end_floor_abs << "/" << s.end_floor_rel << "/" << s.end_T_cmax << ", coarse " << s.end_coarse;
     SL_LOG_INFO(os.str());
 #ifndef SCREWLAW_STANDALONE

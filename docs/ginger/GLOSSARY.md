@@ -122,17 +122,133 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   after the knob clamp: κ × restart, k_e and ke_wall × coasting. Slightly moist
   PETG measured ~1.5 / ~1.2 (stampa C, 2026-10-19). Sweepable.
 
-- **What the law takes over** — With the law on, `GCode::needs_retraction`
-  lifts (Normal lift) at every travel ≥ `stop_travel_mm`, `retract()` ignores
-  `retract_lift_enforce`, and `Print::validate` refuses retraction > 0, wipe,
-  firmware retraction, `retract_restart_extra`, arc fitting, spiral vase,
-  prime tower, more than one filament, by-object printing, z-hop < 1 mm and
-  lift above/below limits. Print pauses / filament changes (`;PAUSE_PRINT`,
-  M600, PAUSE…) are timed as `machine.pause_assumed_s` (300 s).
+- **Anchor** (`screw_law_anchor`, mm³ delivered, default 0 = the
+  characterization's formula) — the standing injection at every restart (head
+  still, screw at `q_max`, `;_ERS_RAMPUP anchor`) that brings the nozzle back to
+  pressure before the bead starts. Set, it replaces the formula and its
+  `anchor_cap_A` cap; it stays within the restart volume f·G1 (it is taken from
+  it, never added) and the extrude-only limit. The formula (fitted on the 3 mm
+  nozzle, ∝ A·(100/v)^x_e) gives < 2 mm³ on the 1.5 mm nozzle at 160–200 mm/s
+  (< 0.5 mm³ is not laid at all): the first ~3 mm after every restart stayed
+  empty and the delayed injection made the bead fat ~1 cm later (seamT8n,
+  2026-11-10); ~30 mm³ ≈ 0.06 s at `q_max`. Sweepable (`;_ERS_SWEEP
+  screw_law_anchor=v`); the law stats count the anchors by formula/knob/cap_A/fG1/eonly.
+
+- **What the law takes over** (takeover, 2026-10-30) — With the law on,
+  `PelletScrewLaw::takeover()` forces in `Print::apply`, before any diff (so
+  objects and regions too), the settings the law replaces: retraction length
+  and `retract_restart_extra` 0, `wipe` / `wipe_on_loops` /
+  `wipe_before_external_loop` off, lift above/below 0, `z_hop_types` Normal and
+  `z_hop` raised to the exit hop, firmware retraction off, scarf seam
+  (`seam_slope_type`) none, ironing off, pressure advance enabled at 0 (Orca writes
+  `SET_PRESSURE_ADVANCE ADVANCE=0`, lab rule), Orca ERS 0 —
+  `filament_*` overrides included. Every change is listed in the G-code header
+  (`; screw_law_takeover: key old -> new`); the UI greys the same keys and the
+  scarf / wipe-on-loops code also checks the law (object / part overrides).
+  `Print::validate` keeps only the structural errors: by-object printing, spiral
+  vase, more than one filament, prime tower, arc fitting, absolute E.
+  `GCode::needs_retraction` lifts (Normal lift) at every travel ≥
+  `stop_travel_mm` and `retract()` ignores `retract_lift_enforce`. Print pauses
+  / filament changes (`;PAUSE_PRINT`, M600, PAUSE…) are timed as
+  `machine.pause_assumed_s` (300 s). Design: the stage still rebuilds runs and
+  stops from the G-code text; next step (planned) is the hybrid split — the
+  generator declares runs / stops with tags and emits the stop sequence, the
+  CoolingBuffer includes the law's stop cost in the layer time, the stage only
+  reshapes E / F after the cooling.
+
+- **Stop exit stays lifted** (2026-10-30) — After `;_ERS_EXIT hop/forward` the
+  head stays at the exit height over the input moves of the gap until the slicer
+  moves Z itself (its lift / landing) or the next run starts (then
+  `;_ERS_EXIT down` on the restart point). Landing at once let a short flat
+  input travel after the run end (Orca `wipe_on_loops`, ~0.2 × nozzle inwards)
+  bring the head back across the part at the layer Z (stool slab audit).
+
+- **Strappo stop exit** (2026-11-12, `stop.strappo_deg` > 0; 0 keeps the exit
+  above) — PETG hairs are spun, not snapped: lifted at the orifice the hair is
+  fed by the cone and never breaks. Instead, after the pause the face is pressed
+  `strappo_press_mm` into the bead (`;_ERS_EXIT press`). Then the head wipes
+  forward over the start of the same closed loop (`wipe`) and leaves it towards
+  the material side with offset y = s·tan θ, following the loop (`strappo`): the
+  hair, rooted at the face edge, is choked by the film under the face and
+  breaks. Then comes an eased lift (Hann Z velocity, `ease_t_s`, pieces ≤
+  `ease_piece_s`) while still following the loop (`lift` / `runout`). Then a
+  travel at the hop height to above the next run start, which replaces the
+  slicer's gap moves, and the same eased descent straight down onto it (`land`).
+  - **Material side:** the loop and its side come from the slicer tag
+    `;_ERS_PATH loop=1 side=L|R` (GCode::extrude_loop).
+  - **Fallback to the old exit:** open paths, radius < `strappo_min_radius_mm`,
+    short loops, other beads under the low face, outside the bed.
+  - **Last stop of a layer:** the head stays lifted and the slicer lands.
+  - **Per object:** `stop.object_overrides` (by object name) gives several
+    variants in one test print.
+  - **Study:** ginger-screw-dynamics `studies/2026-11-11_stacco`.
+  - **After the separation** (2026-11-14, study `studies/2026-11-14_dopo_stacco`):
+    the face stayed < 0.2 mm above the layer for ~200 ms / ~21 mm after the
+    separation while the slow store kept oozing, and the drop hooked onto the
+    walls. Both options are off by default.
+    - `strappo_lift_at_sep` 1 starts the Z ramp at the separation (+
+      `strappo_flat_mm`) instead of after the braking. `strappo_lift_t_s` /
+      `strappo_lift_vz_mm_s` shape the lift only; the landing keeps `ease_*`.
+    - `strappo_reverse_mm3` reverses the screw on the pieces after the
+      separation (`;_ERS_EXIT <piece> reverse`). The E per mm ramps by ≤ 0.5 ×
+      `machine.icv` / v per junction, so Klipper's extruder corner limit never
+      brakes the head (the G2 #2 extruder ICV was raised to 150 for this). The
+      volume comes back at the next restart through the reverse compensation.
+    - **Result (legs prints, PETG, 1.5 mm nozzle):** neither option helped; the
+      reference was best (reversing the screw pushed material out). What removed
+      the stringing was **`coef.T_cmax` 6 s** (every END coast was cut at 3 s with
+      the head still at ~6 mm/s, so a ~2 mm³ drop stayed) together with
+      **`exit_hop_mm` 2** (the drop hangs ~1–1.5 mm and touched the layer's walls
+      on the 1 mm travel). Cost: +3 s per stop (legs: ~+1 h on ~3 h).
+    - `strappo_lift_vertical` 1 (off by default): after the separation the head
+      brakes to rest along the loop at the layer, then one straight `G1 Z` up at
+      `machine.z_max_v` (Kalico's own trapezoid), the travel and the eased
+      landing; no helix. The vertices up to the old lift start keep the helix
+      grid: the room rule sits at its limit right after the separation on
+      concentric walls (2.83 vs 2.8 mm), and a grid spread over the longer
+      braking rejected almost every stop. `machine.z_max_v` must match the
+      printer's `max_z_velocity`.
+
+- **Law segments on curves** (2026-10-31) — Klipper limits the junction speed at
+  a path vertex with the centripetal bound `v² ≤ 0.5·d·a·tan(θ/2)` (d = the
+  shorter adjoining move), so law boundaries a few 0.1 mm from a curve vertex
+  made the head brake to ~20 mm/s at every vertex of closed curved runs, and the
+  boost kept the soft ramp `ACCEL` (a2 ≈ 210) after the head was already at v.
+  The head then crawled through the first ~20 mm (bead +30–40 %) and the screw
+  lagged when it finally reached v (sharp dip ~0.5 at 20–28 mm; stool slab,
+  rings of `geomG1`; straight walls never showed it). Now the boost segments
+  at v use the print `ACCEL` again, and a boundary between two smooth segments
+  (acc at v, tail, coast) within 1 mm / half a chord of a turning vertex is
+  moved onto it, E and time re-cut from the nominal cumulatives (`vertex
+  snaps=` in the law stats). Creep / down keep their ICV-sized steps (taper:
+  snapped too since 2026-11-08, see below).
+  Since 2026-11-08 the law **never changes the acceleration**: every law move
+  runs at the input `ACCEL` of the move it replaces and the restart ramp (a2) is
+  a feedrate profile only (`machine.print_acc` now just caps a2). The lowered
+  `ACCEL` (a2 ≈ 210 in the ramp, `print_acc` 500 elsewhere) also lowered the
+  vertex bound above: with the 1.5 mm nozzle at ~200 mm/s on a D150 loop the
+  ramp ran ~5× its design time (planner_sim `ERS_RAMPUP acc` 0.18). The acc
+  ramp is now snapped to vertices like the other smooth segments.
+  With the print `ACCEL` the constant-F taper / coast segments made Klipper take
+  every speed step (up to ~12 mm/s at the coast start) in a few ms: the head
+  knocked at 150–200 mm/s (seamT8a). Each taper / coast segment is now split
+  into pieces with a linear speed ramp between its neighbours (steps ≤ 1 mm/s,
+  segment time and E/mm unchanged), and the snap distance is only what the
+  vertex bound needs, `1.5·2·v²·tan(turn/2)/a` (≤ 1 mm, ≤ half a chord), so the
+  fine pieces between the vertices of a curve are kept. Taper and acc are
+  snapped too; a boundary passed by a snapped one collapses onto the same
+  vertex; the restart block end may move onto a vertex, and so may the cut
+  between the input E/mm part and the END (forward: the END drops the stretch;
+  backward: the stretch joins the first END segment with the input E/mm). On
+  seamT8j (1.5 mm nozzle, 197 mm/s) planner_sim gives acc / taper / coast
+  1.00 and no dip below 0.8 of F on layers 2–40; the 3 mm mannequin is
+  unchanged (all phases 0.99–1.00, law volume −0.002 %).
 
 - **Law G-code tags** — `;_ERS_LAW restart|end …` (plan inputs),
   `;_ERS_RAMPUP anchor|creep|down|acc|tail`, `;_ERS_RAMPDOWN taper|coast`
-  (both with `e0=` bead E), `;_ERS_SPLIT`, `;_ERS_ACC`, `;_ERS_F`,
+  (both with `e0=` bead E; since 2026-11-08 the END `i=` counts the laid pieces
+  after the speed-step split and vertex collapse, not the design segments),
+  `;_ERS_SPLIT`, `;_ERS_ACC`, `;_ERS_F`,
   `;_ERS_PAUSE`, `;_ERS_REV`, `;_ERS_EXIT`. `GCodeProcessor::process_G1` keeps
   any XY move with `_ERS_RAMP… e0=` as an extrusion (width/flow from `e0`);
   the **Screw flow** preview view (`EViewType::ScrewRate`) colors the bead by

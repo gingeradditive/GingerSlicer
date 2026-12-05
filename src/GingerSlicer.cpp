@@ -4802,7 +4802,7 @@ int CLI::run(int argc, char **argv)
                                     calib_is_writer_param(params.sweep_param) ||
                                     calib_is_gcode_param(params.sweep_param))) {
                         BOOST_LOG_TRIVIAL(error) << "--sweep: unsupported parameter \"" << params.sweep_param
-                            << "\". Supported: screw_law_restart_scale, screw_law_coast_scale, retraction_length,"
+                            << "\". Supported: screw_law_restart_scale, screw_law_coast_scale, screw_law_anchor, retraction_length,"
                                " retraction_speed, deretraction_speed, retract_restart_extra,"
                                " wipe_distance, wipe_speed" << std::endl;
                         valid = false;

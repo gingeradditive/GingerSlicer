@@ -1993,6 +1993,10 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         std::ostringstream max_height_z_tip;
         max_height_z_tip<<"; max_z_height: " << std::fixed << std::setprecision(2) << max_height_z << '\n';
         file.writeln(max_height_z_tip.str());
+
+        // Ginger: settings forced by the pellet screw law (PelletScrewLaw::takeover in Print::apply)
+        for (const std::string &t : print.screw_law_takeover())
+            file.write_format("; screw_law_takeover: %s\n", t.c_str());
     }
 
     file.write_format("; HEADER_BLOCK_END\n\n");
@@ -3775,8 +3779,9 @@ std::string GCode::apply_per_object_sweep(const Print &print, const PrintObject 
             gcode += std::string("; Calib_Param_Sweep: layer: ") + std::to_string(obj_layer_idx) +
                      ", object: " + model_object->name + ", " + cp->sweep_param + ": " + valbuf + "\n";
         } else if (calib_is_law_param(cp->sweep_param)) {
-            // This object's tag replaces the "default" reset from above.
-            gcode = std::string("; Calib_Param_Sweep: layer: ") + std::to_string(obj_layer_idx) + ", object: " +
+            // After the "default" reset from above: the tag sets only this object's knob, the
+            // other one must not keep the value swept by the previous object of the layer.
+            gcode += std::string("; Calib_Param_Sweep: layer: ") + std::to_string(obj_layer_idx) + ", object: " +
                     model_object->name + ", " + cp->sweep_param + ": " + valbuf + "\n" +
                     ";_ERS_SWEEP obj=" + std::to_string(obj_id) + " " + cp->sweep_param + "=" + valbuf + "\n";
         }
@@ -5077,6 +5082,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
         (m_layer != nullptr && m_layer->object()->config().seam_position.value == spMinimumTravels);
     bool enable_seam_slope = ((seam_scarf_type == SeamScarfType::External && !is_hole) || seam_scarf_type == SeamScarfType::All) &&
         ! seam_from_travel_policy &&
+        ! PelletScrewLaw::enabled(m_config) &&   // Ginger: the law owns the seam (takeover; also object / part overrides)
         !m_config.spiral_mode &&
         (loop.role() == erExternalPerimeter || (loop.role() == erPerimeter && m_config.seam_slope_inner_walls)) &&
         layer_id() > 0;
@@ -5119,7 +5125,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     // If region perimeters size not greater than or equal to 2, then skip the wipe inside move as we will extrude in mid air
     // as no neighbouring perimeter exists. If an internal perimeter exists, we should find 2 perimeters touching the de-retraction point
     // 1 - the currently printed external perimeter and 2 - the neighbouring internal perimeter.
-    if (m_config.wipe_before_external_loop.value && !paths.empty() && paths.front().size() > 1 && paths.back().size() > 1 && paths.front().role() == erExternalPerimeter && region_perimeters.size() > 1) {
+    if (m_config.wipe_before_external_loop.value && !PelletScrewLaw::enabled(m_config) && !paths.empty() && paths.front().size() > 1 && paths.back().size() > 1 && paths.front().role() == erExternalPerimeter && region_perimeters.size() > 1) {
         const bool is_full_loop_ccw = loop.polygon().is_counter_clockwise();
         bool is_hole_loop = (loop.loop_role() & ExtrusionLoopRole::elrHole) != 0; // loop.make_counter_clockwise();
         const double nozzle_diam = nozzle_diameter;
@@ -5210,7 +5216,12 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     if (total_multipath_length > 0.0)
         m_multi_flow_segment_path_average_mm3_per_mm = weighted_sum_mm3_per_mm / total_multipath_length;
     // Orca: end of multipath average mm3_per_mm value calculation
-    
+
+    // Ginger: closed loop for the pellet screw law stop exit (strappo, PelletScrewLaw::plan_strappo): the material is on
+    // the left of the print direction for a CCW contour or a CW hole, on the right otherwise.
+    if (PelletScrewLaw::enabled(m_config))
+        gcode += std::string(";_ERS_PATH loop=1 side=") + (is_hole == loop.is_counter_clockwise() ? "R" : "L") + "\n";
+
     if (!enable_seam_slope) {
         for (ExtrusionPaths::iterator path = paths.begin(); path != paths.end(); ++path) {
             gcode += this->_extrude(*path, description, speed_for_path(*path));
@@ -5280,7 +5291,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     }
 
     // make a little move inwards before leaving loop
-    if (m_config.wipe_on_loops.value && paths.back().role() == erExternalPerimeter && m_layer != NULL && m_config.wall_loops.value > 1 && paths.front().size() >= 2 && paths.back().polyline.points.size() >= 3) {
+    if (m_config.wipe_on_loops.value && !PelletScrewLaw::enabled(m_config) && paths.back().role() == erExternalPerimeter && m_layer != NULL && m_config.wall_loops.value > 1 && paths.front().size() >= 2 && paths.back().polyline.points.size() >= 3) {
         // detect angle between last and first segment
         // the side depends on the original winding order of the polygon (inwards for contours, outwards for holes)
         //FIXME improve the algorithm in case the loop is tiny.
@@ -8652,7 +8663,10 @@ bool GCode::needs_retraction(const Polyline &travel, ExtrusionRole role, LiftTyp
     // carries the bead away (stampa A sA1, 2026-10-18). Shorter travels stay inside the run, as the stage sees them.
     if (PelletScrewLaw::enabled(m_config)) {
         lift_type = LiftType::NormalLift;
-        return travel.length() >= scale_(PelletScrewLaw::active_stop_travel_mm());
+        // 0.01 mm margin: the stage measures the travel on the G-code coordinates rounded to 3 decimals, so a travel the
+        // slicer sees as 2.9999 mm can be 3.000 there (flange V13 2026-11-13: "stop by a travel at layer height (no Z
+        // lift)"). Lifting a little earlier is safe: a Z move is a stop for the stage anyway.
+        return travel.length() >= scale_(PelletScrewLaw::active_stop_travel_mm() - 0.01);
     }
     if (travel.length() < scale_(EXTRUDER_CONFIG(retraction_minimum_travel))) {
         // skip retraction if the move is shorter than the configured threshold

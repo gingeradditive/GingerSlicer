@@ -537,7 +537,13 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
 
     auto gcflavor = preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
 
-    bool have_volumetric_extrusion_rate_slope = config->option<ConfigOptionFloat>("max_volumetric_extrusion_rate_slope")->value > 0;
+    // Ginger: with the pellet screw law on (filament), the settings it takes over are greyed (PelletScrewLaw::takeover)
+    const ConfigOptionBools *screw_law_opt = preset_bundle->filaments.get_edited_preset().config.option<ConfigOptionBools>("screw_law_enable");
+    const bool screw_law = screw_law_opt != nullptr && !screw_law_opt->values.empty() && screw_law_opt->get_at(0);
+    for (auto el : { "max_volumetric_extrusion_rate_slope", "wipe_on_loops", "wipe_before_external_loop", "ironing_type" })
+        toggle_field(el, !screw_law);
+
+    bool have_volumetric_extrusion_rate_slope = !screw_law && config->option<ConfigOptionFloat>("max_volumetric_extrusion_rate_slope")->value > 0;
     float have_volumetric_extrusion_rate_slope_segment_length = config->option<ConfigOptionFloat>("max_volumetric_extrusion_rate_slope_segment_length")->value;
     toggle_field("enable_arc_fitting", !have_volumetric_extrusion_rate_slope);
     toggle_line("max_volumetric_extrusion_rate_slope_segment_length", have_volumetric_extrusion_rate_slope);
@@ -786,7 +792,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     for (auto el : { "raft_first_layer_expansion", "raft_first_layer_density"})
         toggle_field(el, have_support_material && !(support_is_normal_tree && !have_raft));
 
-    bool has_ironing = (config->opt_enum<IroningType>("ironing_type") != IroningType::NoIroning);
+    bool has_ironing = !screw_law && (config->opt_enum<IroningType>("ironing_type") != IroningType::NoIroning);
     for (auto el : { "ironing_pattern", "ironing_flow", "ironing_spacing", "ironing_angle", "ironing_inset"})
         toggle_line(el, has_ironing);
     
@@ -904,8 +910,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("small_area_infill_flow_compensation_model", have_small_area_infill_flow_compensation);
 
 
-    toggle_field("seam_slope_type", !has_spiral_vase);
-    bool has_seam_slope = !has_spiral_vase && config->opt_enum<SeamScarfType>("seam_slope_type") != SeamScarfType::None;
+    toggle_field("seam_slope_type", !has_spiral_vase && !screw_law);
+    bool has_seam_slope = !has_spiral_vase && !screw_law && config->opt_enum<SeamScarfType>("seam_slope_type") != SeamScarfType::None;
     toggle_line("seam_slope_conditional", has_seam_slope);
     toggle_line("seam_slope_start_height", has_seam_slope);
     toggle_line("seam_slope_entire_loop", has_seam_slope);

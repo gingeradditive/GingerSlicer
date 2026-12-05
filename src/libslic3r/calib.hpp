@@ -46,7 +46,7 @@ inline double calib_sweep_effective_step(const Calib_Params &params, size_t laye
 // ";_ERS_SWEEP default" restores the filament values), the stage applies it to the runs that follow.
 inline bool calib_is_law_param(const std::string &key)
 {
-    return key == "screw_law_restart_scale" || key == "screw_law_coast_scale";
+    return key == "screw_law_restart_scale" || key == "screw_law_coast_scale" || key == "screw_law_anchor";
 }
 
 // Parameters applied through the G-code writer config (at each layer change for a

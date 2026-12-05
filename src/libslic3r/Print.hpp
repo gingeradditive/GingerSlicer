@@ -968,6 +968,8 @@ public:
     int get_modified_count() const {return m_modified_count;}
     //BBS: add status for whether support used
     bool is_support_used() const {return m_support_used;}
+    // Ginger: settings forced by the pellet screw law at the last apply ("key old -> new"), written in the G-code header.
+    const std::vector<std::string> &screw_law_takeover() const { return m_screw_law_takeover; }
     std::string get_conflict_string() const
     {
         std::string result;
@@ -1069,6 +1071,7 @@ private:
     // Estimated print time, filament consumed.
     PrintStatistics                         m_print_statistics;
     bool                                    m_support_used {false};
+    std::vector<std::string>                m_screw_law_takeover;
 
     //BBS: plate's origin
     Vec3d   m_origin;

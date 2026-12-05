@@ -1259,7 +1259,18 @@ void PrintObject::fuse_lightning_into_walls()
                     g_wall_fusion_profile.islands.fetch_add(1, std::memory_order_relaxed);
 
                 stage = "fuse";
-                const WallFusionResult res = fuse_wall_with_branches(island_shape, branches, params);
+                WallFusionResult res = fuse_wall_with_branches(island_shape, branches, params);
+                // Ginger (2026-11-14, flange hollow walls): the boolean can return slivers - rings of a
+                // millimetre or so where a mouth meets the collar. They skip the sliver rule the walls
+                // went through in PerimeterGenerator (same threshold, same wall_ribs gate: 4 beads, below
+                // which the rib planner cannot weld a loop anyway), so the walk stopped, printed a 0.35 mm
+                // loop and came back: 73 travels over 36 layers of the flange.
+                if (cfg.wall_ribs && ! outer->paths.empty()) {
+                    const double min_len = 4. * double(outer->paths.front().width) * double(scale_(1.));
+                    res.loops.erase(std::remove_if(res.loops.begin(), res.loops.end(),
+                                                   [min_len](const Polygon &p) { return p.length() < min_len; }),
+                                    res.loops.end());
+                }
                 // A branch that roots on no wall at all opens no mouth, but its tube still punches
                 // a hole in the region: the wall comes back with one more ring, which the rib
                 // planner welds like any other loop. Bailing out on gorges == 0 left exactly those

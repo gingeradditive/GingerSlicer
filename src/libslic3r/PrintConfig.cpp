@@ -4903,8 +4903,11 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Pellet screw law");
     def->tooltip = L("Pellet screw extruder: every extrusion run gets a restart (injection that refills the screw after a stop) "
                      "and an end (taper and coasting on the material still flowing), followed by a short pause and a vertical "
-                     "exit. Replaces the pellet ERS. Requires retraction 0, wipe off and a z-hop: the slicer then lifts at "
-                     "every stop.");
+                     "exit. Replaces the pellet ERS. When on, the law takes over the settings it replaces (greyed out, listed "
+                     "in the G-code header as screw_law_takeover): retraction and extra restart length 0, wipe off (also on "
+                     "loops and before external loops), Normal lift at every stop with z-hop at least the exit hop, no lift "
+                     "above / below limits, firmware retraction off, scarf seam off, ironing off, pressure advance 0, "
+                     "Orca extrusion rate smoothing off.");
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionBools { false });
 
@@ -4929,6 +4932,19 @@ void PrintConfigDef::init_fff_params()
     def->max = 3.0;
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionFloats { 1. });
+
+    def = this->add("screw_law_anchor", coFloats);
+    def->label = L("Anchor");
+    def->tooltip = L("Volume the screw injects with the head still at every restart, before the bead starts (0 = from the "
+                     "screw characterization). It covers the time the nozzle takes to come back to pressure: raise it when "
+                     "the first millimetres after a restart stay empty and the bead gets fat further on. It is part of the "
+                     "restart volume, never added to it (at most the whole restart). Small nozzles need more than the "
+                     "characterization gives: 1.5 mm nozzle about 30 mm³.");
+    def->sidetext = "mm³";
+    def->min = 0.;
+    def->max = 100.;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionFloats { 0. });
 
     def = this->add("screw_law_parameters", coStrings);
     def->label = L("Screw characterization");
@@ -8388,7 +8404,7 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def->label = L("Parameter sweep");
     def->tooltip = L("Layer-by-layer parameter sweep for calibration, format \"parameter:start:end:step\". "
                      "The value starts at 'start', changes by 'step' at every layer and holds once 'end' is reached. "
-                     "Supported parameters: screw_law_restart_scale, screw_law_coast_scale (pellet screw law), "
+                     "Supported parameters: screw_law_restart_scale, screw_law_coast_scale, screw_law_anchor (pellet screw law), "
                      "retraction_length, retraction_speed, deretraction_speed, retract_restart_extra, wipe_distance, wipe_speed.");
     def->cli = "sweep";
     def->cli_params = "\"parameter:start:end:step\"";

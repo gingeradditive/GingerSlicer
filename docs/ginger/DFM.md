@@ -411,6 +411,15 @@ when one is nearer than the wall (no second mouth, R9 still honoured), to the wa
 components are found by mutual tube proximity, tested in **both** directions: a child branch ends
 *on* its parent, and the parent has no vertex there, so a one-way test leaves whole sub-trees adrift.
 
+**Slivers out of the boolean (2026-11-14, exhaust flange).** The rings the fusion returns never went
+through the sliver rule of `PerimeterGenerator` (loops shorter than 4 beads dropped under `wall_ribs`),
+and where a mouth meets the perimeter collar the boolean can leave a ring of a millimetre or so. It
+became its own loop in the walk: the head stopped, printed 0.35 mm of it and came back (`;_ERS_PATH`
+loop of 3 segments) — 73 travels over 36 layers of the flange at 1 wall, none with the fusion off. The
+returned rings now go through the same rule (same threshold, same gate) before they are matched to the
+source loops. Flange, 1 wall + fusion, no shells: 189 → 100 travels, layers printed as one path
+234 → 277 of 306, volume and time unchanged.
+
 **Point budget.** The gorges are wall, and wall is walked by the rib planner, the seam, the cooling
 and the G-code writer, so their tessellation is not free. Clipper's default arc tolerance is
 *relative* — 1/500 of the radius, i.e. 0.0035 mm on a pellet bead — and the boolean adds its own
@@ -528,6 +537,10 @@ of `GLOSSARY.md`. DFM consequences used throughout this codebase:
   `;_ERS_RAMPUP/RAMPDOWN/STEADY` in `PressureEqualizer.cpp`.
 - Re-emitted feedrates are quantized at **0.1 mm/s** (upstream Orca uses 1 mm/s — mm³/s-scale
   flow error at pellet cross-sections).
+- With the screw law on, the seam belongs to the law (restart + coasting + exit): scarf seam,
+  wipe on loops and wipe before external loops are taken over (off), see GLOSSARY › What the law
+  takes over. Seam placement still matters: a restart in a sharp concave corner concentrates the
+  start material there (lettering "G", 2026-10-30).
 - Fewer path pieces (D1) means fewer ramps: single-path is also a flow-quality feature. Every
   travel eliminated removes one decompression/recompression cycle and one ERS transition.
 - Calibration: the per-layer Parameter Sweep (`Calib_Param_Sweep`, also headless via

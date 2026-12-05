@@ -39,6 +39,7 @@
 //   ;_ERS_LAW end ...                                     header of every END
 //   G1 X Y [Z] [E] F ;_ERS_RAMPDOWN taper|coast i=<k> e0=<A L>          (coast: no E)
 //   [G1 E-<V> F ;_ERS_REV ...]                            screw reverse, layers >= 2 (stop.reverse_mm3 > 0)
+//   [G1 X Y [Z] E-<e> ;_ERS_EXIT strappo|lift|helix reverse]   strappo pieces with the screw reverse (stop.strappo_reverse_mm3)
 //   G4 P<ms> ;_ERS_PAUSE                                  rest of the machine.pause_s pause (300 ms without reverse)
 //   [G1 Z<z + hop> F ;_ERS_EXIT hop                       exit after every run end (stop.exit_mm > 0): lift, then a short
 //    G1 X Y F ;_ERS_EXIT forward                          move along the last bead direction, so that the strand that does
@@ -59,6 +60,7 @@
 
 namespace Slic3r {
 class PrintConfig;
+class DynamicPrintConfig;
 
 namespace ScrewLaw {
 
@@ -90,9 +92,16 @@ struct Knobs {
     // (v61 + v62 refit, valid 157-315 mm3/s; outside the curve is extrapolated and clamped like every knob).
     double ke_wall_0 = 1.062, ke_wall_1 = -0.231;
     bool   ke_wall_set = false;
+    // Flow range of the ke_wall fit (optional, 0 = off: the curve is extrapolated as before). When set, Q is held at the
+    // bound outside it (2026-11-12, Davide: the extrapolation to the stool legs' ~40 mm3/s raised k_e, i.e. MORE coasting at
+    // LOWER flow, against the physics; no low-flow data exist, so the curve stops at the edge of the measured range).
+    double ke_wall_q_min = 0., ke_wall_q_max = 0.;
     // Material-state scales (filament settings "Restart" / "Coasting"), applied after the clamp: k_r x restart_scale,
     // k_e and ke_wall x coast_scale. 1 = the characterized material.
     double restart_scale = 1., coast_scale = 1.;
+    // Filament "Anchor" (mm3 delivered, 0 = the characterization's formula): the standing injection at every restart,
+    // bounded by the restart volume f G1 and the extrude-only limit like the formula's.
+    double anchor = 0.;
     double k_r(double v, double A, double eta) const;
     double k_e(double v, double A, double eta, bool wall = false) const;
 };
@@ -105,6 +114,52 @@ struct Knobs {
 struct StopParams {
     double reverse_mm3 = 0.; double reverse_time_s = 0.2;
     double exit_mm = 0.; double exit_hop_mm = 1.; double exit_speed_mm_s = 500.;
+    // Strappo exit (2026-11-12, study 2026-11-11_stacco; strappo_deg 0 = off): after the pause the face is pressed
+    // strappo_press_mm into the bead, then the head wipes FORWARD over the start of the same closed loop and leaves it
+    // towards the material side with a lateral offset y(s) = s tan(strappo_deg) (capped at strappo_y_max_mm), following
+    // the loop: the hair, rooted at the face edge and fed only through the film under the face, is choked and breaks.
+    // strappo_flat_mm after the separation (y = strappo_y_sep_mm, 0 = nozzle diameter + 0.05) the eased lift starts
+    // (Hann Z velocity, ramps of ease_t_s, plateau <= ease_vz_mm_s, pieces <= ease_piece_s) while the head keeps
+    // following the loop; then a straight travel at the hop height to above the next run start and the eased descent
+    // straight down onto it
+    // (when the gap is in the same chunk and only travels / comments / fan), else the head stays lifted as the old exit.
+    // Only for closed loops tagged by the slicer (;_ERS_PATH loop=1 side=L|R); the other stops use the old exit.
+    double strappo_deg = 0.; double strappo_press_mm = 0.05; double strappo_y_sep_mm = 0.; double strappo_y_max_mm = 3.5;
+    double strappo_flat_mm = 3.; double strappo_speed_mm_s = 300.; double strappo_chord_mm = 1.;
+    // XY speed during the lift (0 = strappo_speed_mm_s): the head brakes after the separation (the lift then starts once
+    // the braking from the highest reachable separation speed is over) so the ~0.3 s lift takes ~v * 0.3 mm of path
+    double strappo_lift_speed_mm_s = 0.;
+    // helix lift (> 0: the largest helix radius, mm): after the strappo the head turns on an arc of at most one turn towards
+    // the material side while rising and leaves it tangent to the travel (the lift ends on the travel line at the lift speed
+    // if the arc is too short); needs strappo_lift_speed_mm_s (radius >= v^2 / (0.8 ACCEL)). A stop failing its checks
+    // (XY slowdown, Z steps > 1 mm/s, low face back over the bead, not tangent) uses the lift along the loop.
+    double strappo_helix_r_max_mm = 0.;
+    // After the separation (2026-11-14, user: the separation works, what happens after it is the problem - the face stayed
+    // < 0.2 mm above the layer for ~200 ms / 21 mm and a micro ooze hooked onto the walls):
+    // - strappo_lift_at_sep 1: the Z ramp starts strappo_flat_mm after the separation instead of after the XY braking to
+    //   strappo_lift_speed_mm_s (braking and helix stay where they are); strappo_lift_t_s / strappo_lift_vz_mm_s
+    //   (0 = ease_t_s / ease_vz_mm_s) shape the lift only - the landing, right before printing, keeps ease_*; the Hann peak
+    //   pi V / 2T must stay <= machine.z_max_a (the lift vibration does not matter: nothing is printed during it).
+    // - strappo_reverse_mm3 (layers >= 2, 0 = off): screw reverse on the pieces after the separation, as early as the
+    //   extruder allows without touching the XY motion: the reverse per mm ramps by <= 0.5 machine.icv / v at every
+    //   junction (Klipper's extruder corner limit would brake the head) and stays <= 0.9 machine.e_acc / ACCEL; the
+    //   shortest window from the separation holding the volume is used (else what fits: stat "short"). Delivered back at
+    //   the next restart through the reverse compensation (eta V), as reverse_mm3.
+    double strappo_lift_at_sep = 0.; double strappo_lift_t_s = 0.; double strappo_lift_vz_mm_s = 0.;
+    double strappo_reverse_mm3 = 0.;
+    // - strappo_lift_vertical 1 (2026-11-14, legs_tc6_h2: the separation works, the lift does not - the low face moving
+    //   sideways can touch; the user: "salire dopo lo stacco verticali per velocizzare il tutto"): after the separation the
+    //   head goes on along the loop (same offset) braking to rest, then ONE straight G1 Z up to the hop at machine.z_max_v
+    //   (Kalico's own trapezoid at max_z_accel: its vibration does not matter, nothing is printed before the landing),
+    //   then the straight travel and the eased landing (ease_*). No helix, no strappo_lift_at_sep / strappo_lift_*.
+    double strappo_lift_vertical = 0.;
+    double strappo_face_r_mm = 2.; double strappo_min_radius_mm = 10.; double strappo_loop_close_mm = 2.;
+    // > 0 (2026-11-13, stool15f: 496 of 689 old exits were seams on a corner / tight curve, R < strappo_min_radius_mm):
+    // seams below the radius rule are still allowed when the planned XY speed at the separation is >= this (mm/s), with a
+    // check that the low face, after the separation, never comes back within y_sep of the loop (inner side of a concave
+    // corner); seams above strappo_min_radius_mm keep the plain radius rule, no speed check
+    double strappo_v_sep_min_mm_s = 0.;
+    double ease_t_s = 0.15; double ease_vz_mm_s = 6.5; double ease_piece_s = 0.0125;
 };
 
 enum class ShortPolicy { B };   // only B in the MVP (A = "END only" rejected by v54)
@@ -138,6 +193,9 @@ struct LawParams {
     Knobs         knobs;
     ShortRuns     short_runs;
     StopParams    stop;
+    // stop.object_overrides: {"<part of the object name>": {stop keys}} -> the stop of the runs of that object (dry / print
+    // tests of several stop variants in one print; first match wins, matched on "; printing object <name>")
+    std::vector<std::pair<std::string, StopParams>> stop_by_object;
     MachineParams mach;
     std::string   version;
     std::string   path;     // file it was loaded from (informative)
@@ -154,7 +212,7 @@ enum class SegKind { Taper, Coast, Anchor, Creep, Down, Acc, Tail };
 const char *seg_kind_name(SegKind k);
 
 // One law segment along the ORIGINAL path: L mm of head travel (0 = standing), E commanded mm (= mm3),
-// dt design duration (F = 60 L/dt), acc = SET_VELOCITY_LIMIT ACCEL for this move.
+// dt design duration (F = 60 L/dt), acc = design ACCEL (reported only: since 2026-11-08 the law moves keep the input ACCEL).
 struct Segment { double L, E, dt; SegKind kind; double acc; };
 
 struct RestartParams { double Q, x_s, v_c, f, L_B, a2, b, L_b, g; };
@@ -234,6 +292,7 @@ struct StageConfig {
     double e_max_v      = 2000.;    // extruder max velocity (mm/s of E)
     double init_f       = 600.;     // initial modal F (mm/min)
     double bed_min[2] { -1e9, -1e9 }, bed_max[2] { 1e9, 1e9 };   // printable area bounding box (stop exit kept inside)
+    double nozzle_d     = 1.5;      // nozzle diameter (strappo separation offset default)
 };
 
 // Emit (default): the law is written into the G-code (C3/C4); guardrails are errors.
@@ -272,6 +331,8 @@ struct Move {
     double   accel = 0., scv = 0.; // ACCEL (capped by max_accel) / SQUARE_CORNER_VELOCITY active for this move
     double   accel_raw = 0.;       // ACCEL as written in the G-code (restored verbatim by the emitter)
     double   dwell = 0.;           // G4 (s)
+    char     path_side = 0;        // ;_ERS_PATH loop=1 side=L|R (slicer tag before a closed loop): 'L' / 'R', else 0
+    int      obj = -1;             // object being printed ("; printing object <name>"): index in PelletScrewLaw::m_objects
     // planner (kplanner / kp2, klipper=True)
     double   L = 0., L_xy = 0., v = 0., a = 0., epm = 0., dir[3] { 0., 0., 0. };
     double   v0 = 0., vc = 0., v1 = 0., la = 0., ld = 0., ta = 0., tc = 0., td = 0.;
@@ -329,10 +390,13 @@ public:
         size_t in_retracts = 0, in_fw_retracts = 0, in_wipes = 0;
         // C3/C4 emission
         size_t law_restarts = 0, law_ends = 0, law_lines = 0, standing_lines = 0, split_lines = 0, verbatim_run_moves = 0;
-        size_t accel_lines = 0, f_restores = 0, pauses = 0, exits = 0, reverses = 0, pause_extended = 0, comp_applied = 0;
-        size_t tail_speed_cuts = 0, tail_fits = 0, tail_fit_fallbacks = 0, tiny_skipped = 0, fine_xy = 0;
+        size_t accel_lines = 0, f_restores = 0, pauses = 0, exits = 0, exit_downs = 0, exit_lifted_moves = 0, reverses = 0, pause_extended = 0, comp_applied = 0;
+        size_t strappo = 0, strappo_landed = 0, gap_skipped = 0, strappo_helix = 0, strappo_vertical = 0;   // strappo exits (with the eased landing)
+        size_t strappo_reverses = 0, strappo_reverse_short = 0; double strappo_reverse_mm3 = 0.;   // stop.strappo_reverse_mm3
+        std::map<std::string, size_t> strappo_fallback;   // strappo not possible -> old exit, by reason
+        size_t tail_speed_cuts = 0, tail_fits = 0, tail_fit_fallbacks = 0, tiny_skipped = 0, fine_xy = 0, vertex_snaps = 0;
         // law_general: which bound set the anchor, fit_total step-downs, why the coast stopped (emitted plans)
-        size_t xs_formula = 0, xs_cap_A = 0, xs_fG1 = 0, xs_eonly = 0, fits = 0, creep_capped = 0;
+        size_t xs_formula = 0, xs_knob = 0, xs_cap_A = 0, xs_fG1 = 0, xs_eonly = 0, fits = 0, creep_capped = 0;
         size_t end_floor_abs = 0, end_floor_rel = 0, end_T_cmax = 0, end_coarse = 0;
         double comp_mm3 = 0.;          // delivered mm3 added to restarts by the reverse compensation
         double E_runs_in = 0., E_runs_out = 0.;   // commanded E of the runs before / after the law
@@ -349,6 +413,13 @@ public:
     // or a failed self-test. Parameters: GINGER_SCREW_LAW file if set, else the filament screw_law_parameters; the
     // filament scales (restart / coasting) apply in both cases.
     static std::unique_ptr<PelletScrewLaw> create(const PrintConfig &config);
+    // The law takes over (2026-10-30): with the law on, the settings it replaces are forced on the full config before the
+    // print uses it (Print::apply) - retraction / unretract extra, wipe (also on loops / before external loops), lift
+    // above / below, Normal lift with z_hop >= exit_hop_mm, firmware retraction, scarf seam, ironing, pressure advance 0,
+    // Orca ERS - filament_* overrides included. Returns "key old -> new" for every value changed (empty: law off or
+    // nothing to change). The UI greys the same keys (takeover_keys()).
+    static std::vector<std::string> takeover(DynamicPrintConfig &config);
+    static const std::vector<std::string> &takeover_keys();
 #endif
     // Gap length (XY travel, mm) from which the stage counts a STOP (machine.stop_travel_mm of the law loaded by the last
     // create, 3 before): GCode.cpp lifts at every such travel.
@@ -396,19 +467,30 @@ private:
     struct Out;                                // output text of a chunk
     struct Path;                               // extrusion path of a run (arc length along the original moves)
     std::string emit_chunk(const std::string &g);
-    void emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, const ScrewLaw::Run &run);
+    void emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, const ScrewLaw::Run &run, size_t next_first);
     void time_piece();                         // times + integrates m_piece (lookahead carried as in move_time)
     void put_verbatim(Out &o, const ScrewLaw::Move &m, bool origin = false);
     void put_accel(Out &o, double acc_raw);
     void push_move(ScrewLaw::Move &&mv, const char *what);   // into m_piece + emitted-move guardrails
     void put_law_move(Out &o, const ScrewLaw::Move &ref, const double p1[3], bool z, int dec, long long e_units,
-                      double F, double acc, const std::string &tag, bool split);
+                      double F, const std::string &tag, bool split);
     void put_standing(Out &o, const ScrewLaw::Move &ref, double E, double dt, const std::string &tag);
     void put_exit(Out &o, const std::vector<ScrewLaw::Move> &M, const ScrewLaw::Run &run);
+    void put_exit_move(Out &o, const double p1[3], const std::string &txt);   // one stop-exit move (hop / forward / down)
+    void put_exit_move(Out &o, const double p1[3], double F, const std::string &txt, double e = 0.);   // e < 0: strappo reverse
+    struct StrappoPlan;                                                        // strappo exit pieces (see StopParams)
+    bool plan_strappo(const Out &o, const std::vector<ScrewLaw::Move> &M, const ScrewLaw::Run &run, size_t next_first,
+                      StrappoPlan &sp);
+    void put_strappo(Out &o, const StrappoPlan &sp, double V_rev);   // V_rev: stop.strappo_reverse_mm3 (0 = none)
+    double strappo_reverse_profile(const StrappoPlan &sp, double V, std::vector<double> &E) const;
+    void exit_down(Out &o);                                                    // deferred ";_ERS_EXIT down", if still lifted
     void gap_guardrails();
     void sweep_tag(const char *p, const char *end);   // ;_ERS_SWEEP (Parameter Sweep of the screw-law knobs)
     void mark_pause(ScrewLaw::Move &m);
-    void lay_block(Out &o, Path &path, const std::vector<ScrewLaw::Segment> &segs, double A_ref, bool rampup, double s_nominal);
+    // s_max < 0: the block end stays where it is laid (END = run end); >= 0: it may move onto a vertex up to s_max (restart)
+    void lay_block(Out &o, Path &path, const std::vector<ScrewLaw::Segment> &segs, double A_ref, bool rampup, double s_nominal,
+                   double s_max = -1.);
+    double vertex_cut(const Path &path, double s, double v, double lo, double hi) const;   // nearest vertex needing s there, or s
     void lay_plain(Out &o, Path &path, double target);
     void advance(Out &o, Path &path, double target, const std::function<void(size_t, double, double)> &fn);
     [[noreturn]] void fail(const std::string &what, const ScrewLaw::Run *run) const;
@@ -434,6 +516,8 @@ private:
     double m_layer_z = -1e9;                   // Z of the current layer (fallback)
     int    m_role = -1;
     std::vector<std::string> m_roles;
+    int    m_obj = -1;                         // current object ("; printing object" / "; stop printing object")
+    std::vector<std::string> m_objects;
     size_t m_line_base = 0;                    // global index of the first line of the chunk
     // timing / model state (across chunks)
     // planner lookahead across the chunk boundary: unsettled tail of the previous chunk (see move_time)
@@ -464,11 +548,18 @@ private:
     bool   m_warned_gap = false;
     std::string m_first_bad_gap;               // first flat stop travel / gap E-only move (message)
     bool   m_pause_in_gap = false;             // a pause already counted since the last extrusion (tag + command = one)
-    double m_base_restart_scale = 1., m_base_coast_scale = 1.;   // filament values, restored by ";_ERS_SWEEP default"
+    double m_base_restart_scale = 1., m_base_coast_scale = 1., m_base_anchor = 0.;   // filament values, restored by ";_ERS_SWEEP default"
     // emitter state (across chunks): the printer state after the EMITTED lines
     std::vector<ScrewLaw::Move> m_piece;       // emitted plan moves not timed yet
     double m_emit_f = 600., m_emit_accel = 0.; // modal F / ACCEL (as written) of the emitted stream
     double m_epos[3] { 0., 0., 0. };           // emitted position (as written, rounded)
+    // Stop exit still lifted (2026-10-30): the head stays at m_exit_zhop over the input moves of the gap until the slicer
+    // moves Z itself (then its Z is the real one again) or the next run starts (then ";_ERS_EXIT down" to m_exit_z0).
+    // Short flat travels after the run end (Orca wipe_on_loops / seam moves) are thus done lifted, not across the part.
+    bool   m_exit_lifted = false;
+    double m_exit_z0 = 0., m_exit_zhop = 0.;
+    ScrewLaw::Move m_exit_ref;                 // role / layer / SCV of the run the exit belongs to (timing of the moves)
+    bool   m_gap_skip = false;                 // strappo exit with landing: the input motion lines of the gap are replaced
     size_t m_out_line = 0;                     // emitted lines of the previous chunks
     double m_pending_comp = 0.;                // delivered mm3 of the screw reverses, added to the next restart
 };

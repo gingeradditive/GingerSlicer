@@ -52,6 +52,7 @@ static const SweepParamEntry s_sweep_params[] = {
     {"wipe_speed",                           "Wipe speed (mm/s)",                             20,  150},
     {"screw_law_restart_scale",              "Screw law: restart scale (x)",                  0.7, 1.8},
     {"screw_law_coast_scale",                "Screw law: coasting scale (x)",                 0.8, 1.4},
+    {"screw_law_anchor",                     "Screw law: anchor (mm³)",                       0,   50},
 };
 
 Param_Sweep_Dlg::Param_Sweep_Dlg(wxWindow* parent, wxWindowID id, Plater* plater)

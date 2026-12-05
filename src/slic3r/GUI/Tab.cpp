@@ -4,6 +4,7 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/GCode/PelletScrewLaw.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "WipeTowerDialog.hpp"
@@ -3308,6 +3309,10 @@ void TabFilament::update_filament_overrides_page(const DynamicPrintConfig* print
     for (const std::string& opt_key : opt_keys)
     {
         bool is_checked = opt_key=="filament_retraction_length" ? true : (have_retract_length || (screw_law && is_lift_key(opt_key)));
+        // Ginger: keys the screw law takes over (PelletScrewLaw::takeover) are greyed while it is on
+        if (screw_law && opt_key != "filament_z_hop" && opt_key.rfind("filament_", 0) == 0 &&
+            std::find(PelletScrewLaw::takeover_keys().begin(), PelletScrewLaw::takeover_keys().end(), opt_key.substr(9)) != PelletScrewLaw::takeover_keys().end())
+            is_checked = false;
         m_overrides_options[opt_key]->Enable(is_checked);
 
         is_checked &= !m_config->option(opt_key)->is_nil();
@@ -3563,6 +3568,7 @@ void TabFilament::build()
         optgroup->append_single_option_line("screw_law_enable");
         optgroup->append_single_option_line("screw_law_restart_scale");
         optgroup->append_single_option_line("screw_law_coast_scale");
+        optgroup->append_single_option_line("screw_law_anchor");
         optgroup = page->new_optgroup(L("Screw characterization"), L"param_advanced");
         option = optgroup->get_option("screw_law_parameters");
         option.opt.full_width = true;
@@ -3684,12 +3690,15 @@ void TabFilament::toggle_options()
     }
     if (m_active_page->title() == L("Screw law")) {
         const bool screw_law = m_config->opt_bool("screw_law_enable", 0);
-        for (auto el : {"screw_law_restart_scale", "screw_law_coast_scale", "screw_law_parameters"})
+        for (auto el : {"screw_law_restart_scale", "screw_law_coast_scale", "screw_law_anchor", "screw_law_parameters"})
             toggle_option(el, screw_law);
     }
     if (m_active_page->title() == L("Filament"))
     {
-        bool pa = m_config->opt_bool("enable_pressure_advance", 0);
+        // Ginger: pressure advance is taken over (explicitly 0) by the pellet screw law
+        const bool law_pa = m_config->has("screw_law_enable") && m_config->opt_bool("screw_law_enable", 0);
+        toggle_option("enable_pressure_advance", !law_pa);
+        bool pa = !law_pa && m_config->opt_bool("enable_pressure_advance", 0);
         toggle_option("pressure_advance", pa);
 
         //Orca: Enable the plates that should be visible when multi bed support is enabled or a BBL printer is selected; otherwise, enable only the plate visible for the selected bed type.
@@ -4563,6 +4572,15 @@ void TabPrinter::toggle_options()
 
         bool wipe = retraction && m_config->opt_bool("wipe", i);
         toggle_option("retract_before_wipe", wipe, i);
+
+        // Ginger: keys the pellet screw law takes over (PelletScrewLaw::takeover) are greyed while it is on (filament)
+        const ConfigOptionBools *law_opt = wxGetApp().preset_bundle->filaments.get_edited_preset().config.option<ConfigOptionBools>("screw_law_enable");
+        if (law_opt != nullptr && !law_opt->values.empty() && law_opt->get_at(0)) {
+            for (auto el : { "retraction_length", "retract_restart_extra", "wipe", "wipe_distance", "retract_before_wipe",
+                             "retract_lift_above", "retract_lift_below", "retract_lift_enforce", "z_hop_types", "travel_slope" })
+                toggle_option(el, false, i);
+            toggle_option("use_firmware_retraction", false);
+        }
         if (use_firmware_retraction && wipe) {
             //wxMessageDialog dialog(parent(),
             MessageDialog dialog(parent(),

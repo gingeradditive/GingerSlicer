@@ -99,6 +99,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "screw_law_enable",
         "screw_law_restart_scale",
         "screw_law_coast_scale",
+        "screw_law_anchor",
         "screw_law_parameters",
         "default_acceleration",
         "deretraction_speed",
@@ -1180,8 +1181,9 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
         }
     }
 
-    // Ginger: pellet screw law (GCode/PelletScrewLaw). Settings it cannot work with are reported here, before slicing,
-    // with a link to the option (the stage repeats the checks at the export as a backstop).
+    // Ginger: pellet screw law (GCode/PelletScrewLaw). Only the settings the law is structurally incompatible with are
+    // errors here (with a link to the option); the ones it replaces (retraction, wipe, lift, scarf seam, ironing, PA,
+    // Orca ERS) are forced by PelletScrewLaw::takeover() in Print::apply (the stage repeats the checks at the export).
     if (PelletScrewLaw::enabled(m_config)) {
         auto law = [](const std::string &msg, const std::string &opt_key) {
             return StringObjectException{ std::string(L("Pellet screw law")) + ": " + msg, nullptr, opt_key };
@@ -1198,18 +1200,6 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
             return law(L("arc fitting must be off (the law lays its pieces along straight moves)."), "enable_arc_fitting");
         if (!m_config.use_relative_e_distances)
             return law(L("relative E distances are required."), "use_relative_e_distances");
-        if (m_config.use_firmware_retraction)
-            return law(L("firmware retraction must be off: the law handles the stop."), "use_firmware_retraction");
-        if (m_config.retraction_length.get_at(0) > 0.)
-            return law(L("retraction length must be 0: the law handles the stop (set it in the printer or as a filament override)."), "retraction_length");
-        if (m_config.wipe.get_at(0))
-            return law(L("wipe must be off: the law handles the stop."), "wipe");
-        if (m_config.retract_restart_extra.get_at(0) != 0.)
-            return law(L("extra length on restart must be 0: it would be a second injection on top of the law's restart."), "retract_restart_extra");
-        if (m_config.z_hop.get_at(0) < 1.)
-            return law(L("z-hop must be at least 1 mm (3 mm in the tests): the slicer lifts at every stop."), "z_hop");
-        if (m_config.retract_lift_above.get_at(0) > 0. || m_config.retract_lift_below.get_at(0) > 0.)
-            return law(L("\"Only lift Z above / below\" must be 0: the slicer must lift at every height."), "retract_lift_above");
     }
 
     // Cache of layer height profiles for checking:
