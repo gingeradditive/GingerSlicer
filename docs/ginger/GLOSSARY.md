@@ -658,6 +658,13 @@ Aligned to OrcaSlicer PR **#11435** (Clipper2 multiline), **#11765**
   crop must go because the ring's wall-adjacent flank deliberately rides
   outside the contracted surface. Re-enabling the connector there without
   restoring the crop crashes the graph builder; see DFM §2.4b.
+  **Doubled beads at ml ≥ 2 come from the widening, not from the splice**
+  (2026-10-30, stage dumps on 40 layers): two centerline stretches closer
+  than `ml` beads overlap once widened. Hence, in the intermediate pass
+  (`FillParams::multiline_intermediate`), the boundary-grazing deviation
+  shifts by `ml` beads and stays inside the inset region (DFM §2.4), and
+  pocket holes under 1.5 beads are dropped after widening
+  (`drop_tiny_widening_holes`, FillRectilinear.cpp; DFM §2.4b).
 
 - **Clipper2** — Vendored polygon-clipping lib v1.5.2 in
   `deps_src/clipper2/` (mirror of OrcaSlicer, incl. `clipper2_z`). Linked as

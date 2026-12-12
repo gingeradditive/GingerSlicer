@@ -3226,6 +3226,27 @@ static void rejoin_split_rows(Polylines &rows, coord_t gap_max, const ExPolygon 
     }
 }
 
+// Ginger (2026-10-30, matrice multiline sullo stool): l'unione allargata del connect-before-multiply
+// a volte racchiude una tasca piu' piccola di un cordone (cubic ml2 layer 125: un triangolo di 2.4 mm
+// dove convergono tre righe). Il suo binario e' un anello a se' che la ricucitura non fonde: un pezzo
+// in piu' con il suo travel, per un foro che i cordoni attorno chiudono comunque. Si tolgono solo i
+// FORI (orientamento orario, come li restituisce Clipper): l'anello esterno di un'isola piccola e'
+// tutto il riempimento di quell'isola e resta.
+static void drop_tiny_widening_holes(Polylines &rings, double spacing_scaled)
+{
+    const coord_t lim = coord_t(1.5 * spacing_scaled);
+    rings.erase(std::remove_if(rings.begin(), rings.end(), [lim](const Polyline &pl) {
+        if (pl.size() < 4 || pl.points.front() != pl.points.back())
+            return false;
+        Polygon pg(pl.points);
+        pg.points.pop_back();
+        if (pg.area() >= 0.)
+            return false;
+        const Point sz = pg.bounding_box().size();
+        return sz.x() < lim && sz.y() < lim;
+    }), rings.end());
+}
+
 bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillParams params, const std::initializer_list<SweepParams> &sweep_params, Polylines &polylines_out)
 {
     assert(sweep_params.size() >= 1);
@@ -3366,6 +3387,7 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
             // Widen the connected path; the union outline comes back as one outer wall plus the hole
             // walls of the pockets the path encloses - splice them into one single closed loop.
             multiline_fill(joined, params, spacing);
+            drop_tiny_widening_holes(joined, scale_(this->spacing));
             ml_dump("allargato", joined);
             {
                 // tappi del layer sotto (inversioni a U corte nello sparse gia' emesso, stesso frame)
@@ -3895,6 +3917,7 @@ bool FillRectilinear::fill_surface_trapezoidal(
             // walls of the pockets the path encloses - splice them into one single closed loop.
             ml_dump("aperto", joined);
             multiline_fill(joined, params, spacing);
+            drop_tiny_widening_holes(joined, scale_(this->spacing));
             ml_dump("allargato", joined);
             {
                 // tappi del layer sotto (inversioni a U corte nello sparse gia' emesso, stesso frame)

@@ -394,6 +394,22 @@ sit exactly one bead off the boundary (endpoints untouched, graph unchanged), wi
 riding-only collision guard against the other fill lines. **Gated off under lightning wall
 lining**: there a wall-hugging stretch is the product (the "second wall"), not an accident.
 
+**In the connect-before-multiply intermediate pass (2.4b) the distances scale with `ml`
+(2026-10-30).** There the line is a centerline that `multiline_fill()` widens to `ml` beads, so a
+stretch one bead off the boundary walk becomes, once widened, a rail on top of the walk's inner
+rail (stool cubic ml2 layer 186: 66 mm at 0.36 mm). Two parallel centerlines widen without
+overlapping only when `ml` beads apart: the trigger is `(ml − 0.2)` beads, the target `ml`
+beads, and the collision guard uses the same trigger. Because a shift of `ml` beads is large
+(5.7 mm at ml 3), a deviated point must also stay inside the region (the boundary there is
+already the surface inset by half the band); if it does not, the stretch keeps its geometry
+(figure cubic ml3 layer 37: without this check the band ended 2.3 mm past the outer wall,
+because connect-before-multiply has no final crop). Do NOT also require distance from other
+boundary stretches: it rejected good deviations and the connect switched to a different tour
+(stool cubic ml3 layer 80: +45% sparse). At `ml == 1` and in the final emission nothing changes.
+Stool, connect on: cubic ml2 doubled beads 1.52 → 1.13 m, cubic ml3 travel 8.62 → 6.99 m,
+rectilinear ml3 doubled 1.90 → 1.55 m; every ml1 config and grid/triangles/rectilinear ml2
+byte-identical.
+
 ### 2.4b Multiline single path (`fill_multiline` ≥ 2, connect-before-multiply)
 With `connect_infill` the connected pattern is built in Cura order: the row centerlines are
 joined into ONE path first, then `multiline_fill()` widens it into a closed ring and
@@ -415,6 +431,13 @@ from `ml == 1` — all gated on `params.connect_polygons && params.multiline > 1
   produced the full bead of air.
 - **No final `intersection_pl` crop.** The ring is contained by construction, and its
   wall-adjacent flank deliberately rides *outside* the contracted surface — cropping cuts it off.
+- **Pocket holes smaller than 1.5 beads are dropped after widening** (`drop_tiny_widening_holes`,
+  2026-10-30). Where three rows converge the widened union can enclose a hole smaller than a
+  bead (stool cubic ml2 layer 125: a 2.4 mm triangle); its rail is a ring on its own that the
+  splice does not merge, i.e. an extra piece and an extra travel for a hole the surrounding beads
+  close anyway. Only HOLES are dropped (clockwise, as Clipper returns them): the outer ring of a
+  tiny island is that island's whole fill and stays. The generic `drop_stray_fragments` was tried
+  here first and rejected: it also emptied tiny islands (figure: 79 finger tips at ml1, 128 at ml2).
 
 Verification is by cross-section, not by eye: sample the x of every bead at a fixed y and read
 the spacings. A healthy `ml == 2` limb reads `S 727.77  S 730.66  W 733.17` — pattern pair at

@@ -5694,8 +5694,15 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
             append(bnd, p->lines());
         if (! bnd.empty() && line_w > 0.) {
             AABBTreeLines::LinesDistancer<Line> wall(bnd);
-            const double d_trip    = 0.8 * line_w;  // the gap_blocked collision distance
-            const double d_target  = line_w;        // deviated stretch: one bead off the wall
+            // Ginger (2026-10-29, matrice multiline sullo stool): nel passaggio intermedio del
+            // connect-before-multiply questa e' una centerline che multiline_fill allarga a ml cordoni.
+            // Un tratto a UN cordone dalla camminata di bordo diventava, allargato, un binario sopra il
+            // binario interno della camminata (cubic ml2 layer 186: 66 mm a 0.36 mm). Due tratti
+            // paralleli si allargano senza sovrapporsi solo se distano ml cordoni: la soglia e la
+            // destinazione scalano con ml. A ml == 1 e nell'emissione finale non cambia niente.
+            const double ml_k      = params.multiline_intermediate ? double(std::max(1, params.multiline)) : 1.;
+            const double d_trip    = (ml_k - 0.2) * line_w; // the gap_blocked collision distance (0.8 bead at ml 1)
+            const double d_target  = ml_k * line_w;         // deviated stretch: ml beads off the wall
             const double end_guard = 2.0 * line_w;
             const double scan_step = 0.5 * line_w;
             const double min_run   = 1.5 * line_w;  // the gap_blocked coincidence threshold
@@ -5791,7 +5798,8 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
                         others.emplace(other_lines);
                     for (size_t r = 0; r < runs.size(); ++ r) {
                         double coinc = 0.; // parallel-coincident stretch vs the other fill lines
-                        for (double s = runs[r].first; s <= runs[r].second + 1e-9 && coinc <= 1.5 * line_w; s += scan_step) {
+                        bool   neck  = false;
+                        for (double s = runs[r].first; s <= runs[r].second + 1e-9 && coinc <= 1.5 * line_w && ! neck; s += scan_step) {
                             const Point  q = point_at(pl, std::min(s, runs[r].second));
                             const auto [d, li, np] = wall.distance_from_lines_extra<false>(q);
                             const Line  &bl  = bnd[size_t(li)];
@@ -5801,13 +5809,23 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
                                 continue;
                             const Vec2d nrm(-dir.y() / dn, dir.x() / dn); // left normal = inward
                             const Point dev((Vec2d(np.x(), np.y()) + nrm * d_target).cast<coord_t>());
+                            // Ginger (2026-10-30, verifica su figure cubic ml3): a ml cordoni lo
+                            // spostamento e' grande (5.7 mm) e in un collo stretto il punto finiva
+                            // oltre il bordo opposto; senza ritaglio finale il nastro allargato usciva
+                            // dal muro esterno (layer 37: 2.3 mm). Il bordo qui e' gia' la superficie
+                            // ristretta di mezzo nastro: basta che il punto spostato stia dentro,
+                            // altrimenti il tratto resta com'era. Non serve di piu': chiedere anche
+                            // distanza dagli altri tratti di bordo scartava deviazioni buone e il
+                            // connect cambiava giro (stool cubic ml3 layer 80: +45% di sparse).
+                            if (params.multiline_intermediate && wall.distance_from_lines<true>(dev) > - 0.1 * line_w)
+                                neck = true;
                             if (others) {
                                 // Same physical rule as everywhere else: only RIDING another line
                                 // is a collision - parallel (<25deg) closer than 0.8 bead for more
                                 // than 1.5 bead accumulated. Passing near a chord end at an angle
                                 // is the normal neighborhood of the fillet and must not veto.
                                 const auto [od, oi, onp] = others->distance_from_lines_extra<false>(dev);
-                                if (std::abs(od) < 0.8 * line_w) {
+                                if (std::abs(od) < d_trip) {
                                     const Line  &ol = (*others).get_line(size_t(oi));
                                     const Vec2d  ot = (ol.b - ol.a).cast<double>();
                                     const double on = ot.norm();
@@ -5818,8 +5836,8 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
                             if (repl[r].empty() || (dev - repl[r].back()).cast<double>().norm() > 0.2 * line_w)
                                 repl[r].emplace_back(dev);
                         }
-                        if (coinc > 1.5 * line_w)
-                            repl[r].clear(); // would ride another line: keep the original geometry
+                        if (coinc > 1.5 * line_w || neck)
+                            repl[r].clear(); // would ride another line or leave the region: keep the original geometry
                     }
                 }
                 {
