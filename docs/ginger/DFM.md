@@ -518,6 +518,10 @@ improves.
     / support as tour stops / plus re-opened outer ring: travels >= 3 mm 9663 / 10665 / 9210 / 8414,
     screw law restarts 9800 / 11068 / 9799 / 8682, estimated time 26h08 / 27h59 / 26h05 / 25h11;
     infill -> support -> infill sequences 0 / 1358 / 0 / 0; extruded volume per role unchanged.
+    Those runs had double-wall branches above 100 mm. With `tree_support_wall_count` = 1 the branches
+    now stay single-wall above 100 mm (support volume -32 % on the same statue), which removes most of
+    the inner -> outer hops: seam nearest / minimum travels, travels >= 3 mm 6267 / 6100, travel
+    599 / 413 m, screw law restarts 6406 / 6382, estimated time 22h46 / 22h44.
   - ADAPTIVE, no thresholds ("le N cordoni non hanno senso su 1 m^2; una feature
     fuori N cordoni puo' costare 60 cm"): a short unit outside the 12 w reach is no longer sent to the
     tour by default. Its two options are priced in mm on this layer: as a CONTACT of the nearest
