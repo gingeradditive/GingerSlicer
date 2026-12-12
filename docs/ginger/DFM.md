@@ -360,6 +360,15 @@ inside trees cost ~0.47 h over a version that skipped them). Cost: figure_produc
 472 -> 509 m (one tree beside a big island whose wall seam is pinned in a rib: the wall no longer passes the tree
 mid-loop) - accepted.
 
+**Router on too (2026-10-24, night test).** With route_infill on, every tree of the layer was still handed to the router
+of the nearest island with routed infill: it visited them all and came back to finish its infill (sedile with
+supports: router on 829 m of travel vs 655 m off). Now the trees are tour stops whatever the router; the router and
+the wall walk no longer take support (the island choice is removed; their support branches no longer fire). Sedile p1 router on: travel 829 -> 619 m (now
+below router off), infill -> support -> infill excursions 394 -> 0, layer change 29.4 -> 6.3 m, print 24h17 -> 23h49;
+figure_production p3 router on 95.2 -> 93.1 m; support and infill E identical, router off byte-identical. Cost: on a
+big island with trees by opposite ends the router used to pick them up in passing, now each is a stop before or
+after the whole island (sedile seat z 217-225: +8.9 m over 93 layers, against -219 m elsewhere).
+
 **Every fill group is welded** (`group_fills`, Fill.cpp, 2026-10-10, sedile). Only the FIRST SurfaceFill went
 through `union_safety_offset_ex`; the later ones only had the previous fills subtracted, so touching surfaces of
 one fill stayed separate ExPolygons depending on the pattern ORDER (lightning sorts before concentric: the top was

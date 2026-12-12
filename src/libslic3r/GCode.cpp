@@ -4605,50 +4605,18 @@ LayerResult GCode::process_layer(
                     for (size_t k = 0; k < pts.size(); k += stride)
                         next_layer_island_pts.emplace_back(pts[k]);
                 }
-                // Ginger: a quale isola agganciare il support (la piu' vicina fra quelle con infill; se
-                // nessuna ha infill, la piu' vicina in assoluto, via walk del wall).
-                if (m_sp_support_coll != nullptr && ! m_sp_support_ents.empty()) {
-                    Points sp;
-                    for (const ExtrusionEntity *se : m_sp_support_ents)
-                        se->collect_points(sp);
-                    const size_t sstride = sp.empty() ? 1 : std::max<size_t>(1, sp.size() / 256);
-                    double best_inf = std::numeric_limits<double>::max(), best_any = best_inf;
-                    int    bi = -1, ba = -1;
-                    for (size_t i = 0; i < islands.size(); ++ i) {
-                        if (! island_real[i]) continue;
-                        // "Con infill" = con un infill INSTRADATO: il support entra come unita' solo nel
-                        // router (route_infill); il concatenamento normale non lo vede e resterebbe a fine
-                        // layer. Senza router lo stampa il walk del muro, come per le isole senza infill.
-                        bool inf = false;
-                        for (const ObjectByExtruder::Island::Region &reg : islands[i].by_region) {
-                            if (! print.get_print_region(&reg - &islands[i].by_region.front()).config().route_infill)
-                                continue;
-                            for (const ExtrusionEntity *ie : reg.infills)
-                                if (ie->role() != erIroning) { inf = true; break; }
-                        }
-                        double d = std::numeric_limits<double>::max();
-                        for (const Point &a : island_cand[i])
-                            for (size_t k = 0; k < sp.size(); k += sstride)
-                                d = std::min(d, (a - sp[k]).cast<double>().norm());
-                        if (inf && d < best_inf) { best_inf = d; bi = int(i); }
-                        if (d < best_any) { best_any = d; ba = int(i); }
-                    }
-                    m_sp_support_island     = bi >= 0 ? bi : ba;
-                    m_sp_support_via_infill = bi >= 0;
-                    if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
-                        std::fprintf(stderr, "[SPSUP] z=%.1f support: %zu entita', isola %d via %s (distanza %.0f mm)\n",
-                                     m_layer ? m_layer->print_z : -1., m_sp_support_ents.size(), m_sp_support_island,
-                                     m_sp_support_via_infill ? "infill" : "wall", (bi >= 0 ? best_inf : best_any) * SCALING_FACTOR);
-                }
-
                 // Ginger (2026-10-11, sedile, Davide: "il wall deve essere stampato tutto insieme"): senza un infill instradato
                 // il support veniva stampato dal walk del muro, sospeso a meta' giro sul vertice piu' vicino agli alberi; poi
                 // tutti gli alberi e il ritorno a quel vertice (sedile: 648 layer su 649, 143 m di ritorni, le due meta' del
                 // muro esterno a ~1 minuto l'una dall'altra). Ora ogni albero e' una TAPPA del giro delle isole: lo stampa il
-                // giro dove conviene, prima o dopo un'isola, e il muro resta intero. Via router (infill instradato) invariato.
+                // giro dove conviene, prima o dopo un'isola, e il muro resta intero.
+                // 2026-10-24 (test notturno, sedile col router acceso): anche con un infill instradato. Il router dell'isola
+                // piu' vicina prendeva TUTTI gli alberi del layer come unita' del suo giro: li visitava tutti e tornava
+                // dall'altra parte a finire l'infill (+187 m di travel sul sedile rispetto al router spento). Ora gli alberi
+                // sono sempre tappe del giro delle isole; l'aggancio al router e al walk del muro non si usa piu'.
                 const size_t        n_islands = islands.size();
                 std::vector<size_t> support_stop; // tappa extra -> indice in m_sp_support_ents
-                if (m_sp_support_coll != nullptr && ! m_sp_support_ents.empty() && ! m_sp_support_via_infill) {
+                if (m_sp_support_coll != nullptr && ! m_sp_support_ents.empty()) {
                     for (size_t k = 0; k < m_sp_support_ents.size(); ++ k) {
                         Points pts;
                         m_sp_support_ents[k]->collect_points(pts);
@@ -4662,7 +4630,8 @@ LayerResult GCode::process_layer(
                         island_real.emplace_back(1);
                         support_stop.emplace_back(k);
                     }
-                    m_sp_support_island = -1; // nessuna isola lo aggancia al muro
+                    m_sp_support_island     = -1; // nessuna isola lo aggancia, ne' al muro ne' al router
+                    m_sp_support_via_infill = false;
                 }
                 std::vector<size_t> island_order = order_islands_tour(island_cand, this->last_pos(), island_entry,
                                                                       next_layer_island_pts.empty() ? nullptr : &next_layer_island_pts);
