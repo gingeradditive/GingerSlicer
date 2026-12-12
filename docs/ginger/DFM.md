@@ -352,7 +352,7 @@ it used to be printed by the wall walk, suspended mid-loop at the vertex nearest
 return (sedile with supports: 648/649 layers, 143 m of returns, the two halves of the outer wall ~1 min apart). Now
 each support entity is a stop of `order_islands_tour`, and on layers with such stops the remaining tour is re-planned
 from the real head position after every stop (an island is a point to the tour, but a big island is left from the
-far side). The via-router path is unchanged. Support always RETRACTS like every other feature (pellet oozes;
+far side). Support always RETRACTS like every other feature (pellet oozes;
 Davide): the upstream rule in `needs_retraction` that skipped the retraction for travels inside a support island /
 inner-tree base area is removed (it fired on the plain support path; on the deferred one it never did). Sedile
 with supports: travel 811 -> 540 m, outer walls split by support 624 -> 0, print 25h06 -> 24h31 (the retractions
@@ -363,7 +363,7 @@ mid-loop) - accepted.
 **Router on too (2026-10-24, night test).** With route_infill on, every tree of the layer was still handed to the router
 of the nearest island with routed infill: it visited them all and came back to finish its infill (sedile with
 supports: router on 829 m of travel vs 655 m off). Now the trees are tour stops whatever the router; the router and
-the wall walk no longer take support (the island choice is removed; their support branches no longer fire). Sedile p1 router on: travel 829 -> 619 m (now
+the wall walk no longer take support (the island choice and their support branches are removed). Sedile p1 router on: travel 829 -> 619 m (now
 below router off), infill -> support -> infill excursions 394 -> 0, layer change 29.4 -> 6.3 m, print 24h17 -> 23h49;
 figure_production p3 router on 95.2 -> 93.1 m; support and infill E identical, router off byte-identical. Cost: on a
 big island with trees by opposite ends the router used to pick them up in passing, now each is a stop before or
@@ -500,17 +500,24 @@ improves.
     that disappears on the next layer costs one extra hop whichever way (parity); the weight makes
     it a travel inside the layer rather than a layer change (figure layer 214/215: 178 mm in-layer
     instead of 175 + 176 at the layer change).
-  - SUPPORT (2026-09-08, Davide: "se in quel layer c'e' l'infill lo fa dall'infill, se non c'e' dal
-    walk del wall"): in single path the layer's support is no longer a block printed before the
-    islands (it cost the trip layer-end -> support, 18 of 21 m of layer change on the figure with
-    tree supports, plus support -> wall seam, 6.5 m). It is deferred and attached to the nearest
-    island: as units of that island's infill router (tour + suspensions place it where the head
-    passes closest) when the island has infill, otherwise as a contact of the wall walk (nearest
-    vertex, the whole support chained from there, then resume); whatever is left prints at the end
-    of the layer. Support roles/speeds are kept (the role drives `_extrude`). `[SPSUP]` under
-    `GINGER_SINGLE_PATH_DEBUG`. Measured (figure final object, 675 layers, 217 with support):
-    travel 111.9 -> 94.9 m, layer change 21.2 -> 6.1 m, support-related 31.9 -> 22.0 m; the
-    remaining support cost is the deviation itself (~2 x 18 mm median distance from the wall).
+  - SUPPORT: in single path the layer's support is not a block printed before the islands (that
+    cost the trip layer-end -> support and support -> wall seam on every layer). Each support
+    entity (`m_sp_support_ents`, a tree branch is one entity; empty collections left by tree
+    support are dropped, `sp_append_entities_with_ends`) is a stop of the island tour, printed
+    whole between two islands (§2.3, "Support trees are stops of the island tour"). On the first
+    layer the support prints at the end of the layer: the object brim is printed on arrival at the
+    first island, and a stop before it would put support on the bed before the brim. Any entity
+    left over also prints at the end of the layer (`[SPSUP]` under `GINGER_SINGLE_PATH_DEBUG`).
+    Support roles/speeds are kept (the role drives `_extrude`). A no_sort support collection (a
+    double-wall tree branch: inner wall starting with its anchor, then the outer ring) prints in its
+    stored order, and a support path that is a loop opened only by the clip (ends within half a
+    bead) is re-opened at the vertex nearest the head with the same gap (`extrude_support_entities`):
+    Orca opens the outer ring at the contour's first vertex, anywhere on the circle, so the hop from
+    the end of the inner wall was about one branch diameter instead of one bead.
+    Measured on an 824-layer tree-support statue (wall_loops 1, route_infill), seam nearest / before
+    / support as tour stops / plus re-opened outer ring: travels >= 3 mm 9663 / 10665 / 9210 / 8414,
+    screw law restarts 9800 / 11068 / 9799 / 8682, estimated time 26h08 / 27h59 / 26h05 / 25h11;
+    infill -> support -> infill sequences 0 / 1358 / 0 / 0; extruded volume per role unchanged.
   - ADAPTIVE, no thresholds (2026-09-08, Davide: "le N cordoni non hanno senso su 1 m^2; una feature
     fuori N cordoni puo' costare 60 cm"): a short unit outside the 12 w reach is no longer sent to the
     tour by default. Its two options are priced in mm on this layer: as a CONTACT of the nearest
@@ -1075,7 +1082,7 @@ units and to any distance. Today the wall is emitted whole, and only then the in
 by that time the head has no wall left to travel along.
 
 **Closed (2026-09-11)**: the wall walk now suspends for infill units too, the same way it already
-does for hole loops, single-bead spurs and support. Which units: among the planned tour's stops,
+does for hole loops and single-bead spurs. Which units: among the planned tour's stops,
 the closed loops within 12 beads of the wall whose incoming jump is long (over 8 beads) and worth
 more than the detour. Then — and this is the part that matters — **the tour is re-planned without
 those stops and the two costs are compared**: the move happens only if the plan improves by more
@@ -1133,7 +1140,6 @@ belongs (full map in the GLOSSARY entry "Continuous path mode"):
 | infill router (one tour, suspensions) | `route_infill` (Strength › Infill) | region |
 | wall seam, wall order and walk, island tour with look-ahead, deferred support, SeamPlacer model skipped | `seam_position = minimum_travels` | object |
 | last wall hooked onto the infill, infill stops printed by the wall walk | both of the above (the plan asks the router where the infill starts; without the router the stops would print twice) | |
-| support attached to an island without a routed infill | printed by that island's wall walk | |
 
 Migration: a file with the mode on loads with `route_infill = 1` and `seam_position =
 minimum_travels` (the mode ignored the written seam position anyway: with it on, a loop without a

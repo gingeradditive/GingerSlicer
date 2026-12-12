@@ -488,7 +488,7 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
 
 - **Route infill as one chain** (`route_infill`, Strength › Infill; router in
   `GCode::extrude_infill_routed`) — Order, not geometry: all infill pieces of an island (sparse,
-  internal solid, top, bottom, plus attached support) are stops of one tour, and the sparse loop is
+  internal solid, top, bottom) are stops of one tour, and the sparse loop is
   suspended where it passes next to a patch. Per region (applied right before routing). Without it
   Orca's chaining prints each feature whole. Knee with the rest off: 111 m → 42 m.
 
@@ -496,7 +496,8 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   for travel and the cosmetic seam is given up: each loop opens where the head is, walls are
   walked (closed loops first, nearby rings and spurs absorbed as contacts), the last wall ends
   where the routed infill begins (needs `route_infill` as well), islands are toured looking ahead
-  to the next layer's start, support is deferred into the tour, the SeamPlacer model is not built,
+  to the next layer's start, each support entity is a stop of the island tour (printed whole between
+  two islands, never inside an infill), the SeamPlacer model is not built,
   and the scarf is not used. Per object, as `seam_position` always was — which also removed the old
   scope bug of the mode (a region key read as a layer decision from whatever region printed last).
 

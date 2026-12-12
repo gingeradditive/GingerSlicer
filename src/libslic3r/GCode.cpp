@@ -3789,6 +3789,26 @@ std::string GCode::apply_per_object_sweep(const Print &print, const PrintObject 
     return gcode;
 }
 
+// first_point() / last_point() of a collection follow entities.front() / back() down to a path. An
+// empty collection on either chain (tree support leaves some) has no end points: the single-path
+// router must not take it as a unit, or asking for its ends reads past an empty vector.
+static bool sp_entity_has_ends(const ExtrusionEntity *e)
+{
+    const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e);
+    return c == nullptr ||
+           (! c->entities.empty() && sp_entity_has_ends(c->entities.front()) && sp_entity_has_ends(c->entities.back()));
+}
+// Appends `e` if it has end points, otherwise the parts of it that do: empty collections drop out,
+// every extrusion stays.
+static void sp_append_entities_with_ends(const ExtrusionEntity *e, std::vector<const ExtrusionEntity *> &out)
+{
+    if (sp_entity_has_ends(e))
+        out.push_back(e);
+    else if (const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e))
+        for (const ExtrusionEntity *ch : c->entities)
+            sp_append_entities_with_ends(ch, out);
+}
+
 // In sequential mode, process_layer is called once per each object and its copy,
 // therefore layers will contain a single entry and single_object_instance_idx will point to the copy of the object.
 // In non-sequential mode, process_layer is called per each print_z height with all object and support layers accumulated.
@@ -4548,24 +4568,18 @@ LayerResult GCode::process_layer(
                     if (is_overridden == (print_wipe_extrusions != 0)) {
                         // Ginger (2026-09-27): parte di Seam position = Minimum travels (era continuous_path_mode).
                         if (m_config.seam_position.value == spMinimumTravels && ! print_wipe_extrusions) {
-                            // Ginger (2026-09-08, figure plate 3 con support, Davide): il support stampato
-                            // PRIMA delle isole costava ogni layer il viaggio fine-oggetto -> support (18 m
-                            // di cambio layer su 21, punte di 540 mm) + support -> seam del wall (6.5 m).
-                            // Rimandato: lo stampa il router dell'infill dell'isola piu' vicina (unita'
-                            // fra le altre), o il walk del wall se quell'isola non ha infill; il resto a
-                            // fine layer.
+                            // Ginger: il support stampato PRIMA delle isole costava ogni layer il viaggio
+                            // fine-oggetto -> support e poi support -> seam del wall. Rimandato: ogni
+                            // entita' e' una tappa del giro delle isole (sotto); il resto a fine layer.
                             m_sp_support_coll = instance_to_print.object_by_extruder.support;
                             m_sp_support_role = support_extrusion_role;
                             m_sp_support_ents.clear();
                             for (const ExtrusionEntity *se : m_sp_support_coll->entities) {
                                 const ExtrusionRole r = se->role();
                                 if (r == support_extrusion_role || (support_extrusion_role == erMixed && r != erIroning))
-                                    m_sp_support_ents.push_back(se);
+                                    sp_append_entities_with_ends(se, m_sp_support_ents);
                             }
                             m_sp_support_done.assign(m_sp_support_ents.size(), 0);
-                            m_sp_support_island     = -1;
-                            m_sp_support_via_infill = false;
-                            m_sp_support_attach     = false;
                         } else {
                         gcode += this->extrude_support(
                             // support_extrusion_role is erSupportMaterial, erSupportTransition, erSupportMaterialInterface or erMixed for all extrusion paths.
@@ -4624,18 +4638,15 @@ LayerResult GCode::process_layer(
                     for (size_t k = 0; k < pts.size(); k += stride)
                         next_layer_island_pts.emplace_back(pts[k]);
                 }
-                // Ginger (2026-10-11, sedile, Davide: "il wall deve essere stampato tutto insieme"): senza un infill instradato
-                // il support veniva stampato dal walk del muro, sospeso a meta' giro sul vertice piu' vicino agli alberi; poi
-                // tutti gli alberi e il ritorno a quel vertice (sedile: 648 layer su 649, 143 m di ritorni, le due meta' del
-                // muro esterno a ~1 minuto l'una dall'altra). Ora ogni albero e' una TAPPA del giro delle isole: lo stampa il
-                // giro dove conviene, prima o dopo un'isola, e il muro resta intero.
-                // 2026-10-24 (test notturno, sedile col router acceso): anche con un infill instradato. Il router dell'isola
-                // piu' vicina prendeva TUTTI gli alberi del layer come unita' del suo giro: li visitava tutti e tornava
-                // dall'altra parte a finire l'infill (+187 m di travel sul sedile rispetto al router spento). Ora gli alberi
-                // sono sempre tappe del giro delle isole; l'aggancio al router e al walk del muro non si usa piu'.
+                // Ginger Minimum travels: ogni albero di support e' una TAPPA del giro delle isole, stampata intera
+                // fra un'isola e l'altra (indici da n_islands in su). Stampato dal walk del muro sospendeva il muro a
+                // meta' giro e ci tornava dopo tutti gli alberi; agganciato al router dell'infill dell'isola piu'
+                // vicina, il router visitava tutti gli alberi del layer e tornava indietro a finire l'infill.
+                // Al primo layer il support resta a fine layer: il brim dell'oggetto si stampa all'arrivo sulla
+                // prima isola, e una tappa prima di quella metterebbe il support sul piano prima del brim.
                 const size_t        n_islands = islands.size();
                 std::vector<size_t> support_stop; // tappa extra -> indice in m_sp_support_ents
-                if (m_sp_support_coll != nullptr && ! m_sp_support_ents.empty()) {
+                if (m_sp_support_coll != nullptr && ! first_layer) {
                     for (size_t k = 0; k < m_sp_support_ents.size(); ++ k) {
                         Points pts;
                         m_sp_support_ents[k]->collect_points(pts);
@@ -4649,15 +4660,13 @@ LayerResult GCode::process_layer(
                         island_real.emplace_back(1);
                         support_stop.emplace_back(k);
                     }
-                    m_sp_support_island     = -1; // nessuna isola lo aggancia, ne' al muro ne' al router
-                    m_sp_support_via_infill = false;
                 }
                 std::vector<size_t> island_order = order_islands_tour(island_cand, this->last_pos(), island_entry,
                                                                       next_layer_island_pts.empty() ? nullptr : &next_layer_island_pts);
                 for (size_t island_seq = 0; island_seq < island_order.size(); ++ island_seq) {
                     // Con tappe di support il giro si RIPIANIFICA dalla posizione vera della testa a ogni tappa: il giro
                     // tratta un'isola come un punto (uscita = entrata), ma da un'isola grande si esce dall'altra parte, e un
-                    // albero messo "subito dopo" poteva stare a 500 mm (figure_production piatto 3 senza router: +39 m).
+                    // albero messo "subito dopo" poteva stare a centinaia di mm.
                     // Solo nei layer con tappe di support: gli altri restano col giro di sempre.
                     if (! support_stop.empty() && island_seq > 0 && island_order.size() - island_seq > 1) {
                         const std::vector<size_t> rest(island_order.begin() + island_seq, island_order.end());
@@ -4686,7 +4695,6 @@ LayerResult GCode::process_layer(
                         continue;
                     }
                     ObjectByExtruder::Island &island = islands[island_order[island_seq]];
-                    m_sp_support_attach = m_sp_support_coll != nullptr && int(island_order[island_seq]) == m_sp_support_island;
                     // Look-ahead target for seam orientation: the entry point of the NEXT REAL island
                     // in the tour (empty sliver islands print nothing and make no valid target).
                     const Point* next_island_target = nullptr;
@@ -4753,9 +4761,8 @@ LayerResult GCode::process_layer(
                     }
                     // ironing
                     gcode += this->extrude_infill(print,by_region_specific, true);
-                    m_sp_support_attach = false;
                 }
-                // Ginger: support rimasto (nessuna isola, o non consumato dal router/walk): a fine layer.
+                // Ginger: support rimasto (primo layer, o fermata non stampata): a fine layer.
                 if (m_sp_support_coll != nullptr) {
                     ExtrusionEntitiesPtr rest;
                     for (size_t k = 0; k < m_sp_support_ents.size(); ++ k)
@@ -4769,7 +4776,6 @@ LayerResult GCode::process_layer(
                     if (m_sp_support_role == erMixed || m_sp_support_role == erSupportMaterialInterface)
                         gcode += this->extrude_support(*m_sp_support_coll, erIroning);
                     m_sp_support_coll   = nullptr;
-                    m_sp_support_attach = false;
                     m_sp_support_ents.clear();
                     m_sp_support_done.clear();
                 }
@@ -6225,12 +6231,7 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                 bool wall_suspended = false;
                 bool has_claimed = false;
                 for (size_t j = i + 1; j < emit_order.size(); ++ j) if (claimed_by[j] == int(i)) has_claimed = true;
-                // Ginger (2026-09-08): support agganciato a questa isola SENZA infill: contatto del walk
-                // (vertice piu' vicino al support), stampato tutto in catena da li', poi si riprende.
-                bool sp_wall_support = false;
-                if (m_sp_support_attach && ! m_sp_support_via_infill && m_sp_support_coll != nullptr)
-                    for (char dn : m_sp_support_done) if (! dn) { sp_wall_support = true; break; }
-                if (const auto *wl = dynamic_cast<const ExtrusionLoop *>(ee); single_path && wl != nullptr && (! open_pieces.empty() || has_claimed || sp_wall_support || ! s_sp_infill_walked.empty()) && ! wl->paths.empty()) {
+                if (const auto *wl = dynamic_cast<const ExtrusionLoop *>(ee); single_path && wl != nullptr && (! open_pieces.empty() || has_claimed || ! s_sp_infill_walked.empty()) && ! wl->paths.empty()) {
                     ExtrusionLoop lp = *wl;
                     lp.split_at(seam_ptr != nullptr ? *seam_ptr : this->last_pos(), false);
                     struct V { size_t pi, k; };
@@ -6269,19 +6270,6 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                                 }
                             contacts.push_back({ bv, size_t(-3), false, ie });
                         }
-                    if (verts.size() >= 3 && sp_wall_support) {
-                        Points sp;
-                        for (size_t k = 0; k < m_sp_support_ents.size(); ++ k)
-                            if (! m_sp_support_done[k]) m_sp_support_ents[k]->collect_points(sp);
-                        const size_t sstride = sp.empty() ? 1 : std::max<size_t>(1, sp.size() / 256);
-                        double bd = std::numeric_limits<double>::max(); size_t bv = 0;
-                        for (size_t vi = 0; vi < verts.size(); ++ vi)
-                            for (size_t k = 0; k < sp.size(); k += sstride) {
-                                const double d = (sp[k] - vpt(vi)).cast<double>().norm();
-                                if (d < bd) { bd = d; bv = vi; }
-                            }
-                        contacts.push_back({ bv, size_t(-2), false, nullptr });
-                    }
                     if (verts.size() >= 3)
                         for (size_t j = 0; j < open_pieces.size(); ++ j) {
                             const Point a = open_pieces[j]->first_point(), b = open_pieces[j]->last_point();
@@ -6325,17 +6313,6 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                         for (const C &c : contacts) {
                             emit_range(v_start, c.vi, false);
                             v_start = c.vi;
-                            if (c.piece == size_t(-2)) {
-                                ExtrusionEntitiesPtr rest;
-                                for (size_t k = 0; k < m_sp_support_ents.size(); ++ k)
-                                    if (! m_sp_support_done[k]) { rest.push_back(const_cast<ExtrusionEntity *>(m_sp_support_ents[k])); m_sp_support_done[k] = 1; }
-                                const Point at = vpt(c.vi);
-                                if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
-                                    std::fprintf(stderr, "[SPSUP] z=%.1f walk sospeso al vertice %zu/%zu per il support (%zu entita')\n",
-                                                 this->m_layer ? this->m_layer->print_z : -1., c.vi, verts.size(), rest.size());
-                                gcode += this->extrude_support_entities(rest, &at);
-                                continue;
-                            }
                             if (c.piece == size_t(-3)) {
                                 // Riempimento: entrato e lasciato dal punto piu' vicino alla testa,
                                 // che qui e' il vertice del muro. Il router poi lo salta.
@@ -6410,7 +6387,6 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
         const ExtrusionLoop   *loop;   // != nullptr for closed loops (free entry anywhere)
         bool                   atomic; // no_sort collection: stored order, entered at first_point
         bool                   done;
-        int                    sup = -1; // >= 0: entita' di support (indice in m_sp_support_ents), stampata intera
     };
     std::vector<Unit> units;
     // Costo "proprio" di ogni corta = deviazione e ritorno dal vertice piu' vicino del maggiore
@@ -6426,8 +6402,8 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
         if (const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e)) {
             if (c->entities.empty())
                 return;
-            if (c->no_sort) {
-                units.push_back({ e, nullptr, true, false, -1 });
+            if (c->no_sort && sp_entity_has_ends(c)) {
+                units.push_back({ e, nullptr, true, false });
                 return;
             }
             // Ginger (2026-09-08, knee z=163.8): una collezione ORDINABILE i cui path si concatenano
@@ -6441,26 +6417,17 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                     chained = false;
             }
             if (chained) {
-                units.push_back({ e, nullptr, true, false, -1 });
+                units.push_back({ e, nullptr, true, false });
                 return;
             }
             for (const ExtrusionEntity *ch : c->entities)
                 flatten(ch);
             return;
         }
-        units.push_back({ e, dynamic_cast<const ExtrusionLoop *>(e), false, false, -1 });
+        units.push_back({ e, dynamic_cast<const ExtrusionLoop *>(e), false, false });
     };
     for (const ExtrusionEntity *ee : extrusions)
         flatten(ee);
-    // Ginger (2026-09-08): il support agganciato a questa isola entra nel router come unita' (una
-    // per entita' di primo livello, stampata intera dal ruolo di support): il tour e le sospensioni
-    // lo mettono dove la testa passa piu' vicino.
-    if (m_sp_support_attach && m_sp_support_via_infill && m_sp_support_coll != nullptr)
-        for (size_t k = 0; k < m_sp_support_ents.size(); ++ k)
-            if (! m_sp_support_done[k]) {
-                const ExtrusionEntity *e = m_sp_support_ents[k];
-                units.push_back({ e, dynamic_cast<const ExtrusionLoop *>(e), dynamic_cast<const ExtrusionEntityCollection *>(e) != nullptr, false, int(k) });
-            }
 
     // Ginger (2026-09-07): un'unita' LUNGA (anello chiuso o path aperto, > 40 touch) non entra nei
     // cluster ne' nei contatti: stampata intera dentro una sospensione perderebbe le proprie
@@ -6536,22 +6503,6 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
     };
     emit_unit = [this, &gcode, extrusion_name, &units](Unit &u) {
         u.done = true;
-        if (u.sup >= 0) {
-            m_sp_support_done[u.sup] = 1;
-            if (const auto *sc = dynamic_cast<const ExtrusionEntityCollection *>(u.ee))
-                gcode += this->extrude_support(*sc, m_sp_support_role);
-            else {
-                const Point c = this->last_pos();
-                if (u.loop == nullptr && u.ee->can_reverse() &&
-                    (u.ee->last_point() - c).cast<double>().squaredNorm() < (u.ee->first_point() - c).cast<double>().squaredNorm()) {
-                    std::unique_ptr<ExtrusionEntity> rev(u.ee->clone());
-                    rev->reverse();
-                    gcode += this->extrude_entity(*rev, "support material", -1.);
-                } else
-                    gcode += this->extrude_entity(*u.ee, "support material", -1.);
-            }
-            return;
-        }
         if (u.atomic) {
             const auto *eec = static_cast<const ExtrusionEntityCollection *>(u.ee);
             const Point cur = this->last_pos();
@@ -7253,7 +7204,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
     }
     emit_suspended = [&](Unit &un, bool rev, int depth) {
         const Point cur = this->last_pos();
-        if (un.sup >= 0 || depth >= kMaxDepth) {
+        if (depth >= kMaxDepth) {
             emit_unit(un);
             return;
         }
@@ -7559,8 +7510,46 @@ std::string GCode::extrude_support_entities(const ExtrusionEntitiesPtr &ents_in,
     ExtrusionEntitiesPtr ents(ents_in);
     Point start = from != nullptr ? *from : this->last_pos();
     chain_and_reorder_extrusion_entities(ents, &start);
+    // Un path di support che e' un anello aperto solo dal clip (capi entro mezzo cordone) si riapre
+    // nel vertice piu' vicino alla testa, con lo stesso spazio di chiusura. Serve al ramo di tree a
+    // doppia parete (collezione no_sort: parete interna con l'aggancio, poi l'anello esterno): Orca
+    // apre l'anello esterno sul primo vertice del contorno, in un punto qualsiasi del cerchio, e il
+    // salto dalla fine della parete interna era di circa un diametro invece di un cordone.
+    auto reopened = [this](const ExtrusionPath &p) -> std::unique_ptr<ExtrusionPath> {
+        const Points &pts = p.polyline.points;
+        if (pts.size() < 4 || ! p.widths.empty())
+            return nullptr;
+        const double gap = (pts.front() - pts.back()).cast<double>().norm();
+        if (gap > 0.5 * scale_(double(p.width)))
+            return nullptr;
+        const Point cur  = this->last_pos();
+        int         best = 0;
+        double      bd   = std::numeric_limits<double>::max();
+        for (int k = 0; k < int(pts.size()); ++ k)
+            if (const double d = (pts[k] - cur).cast<double>().squaredNorm(); d < bd) { bd = d; best = k; }
+        if (best == 0 || best == int(pts.size()) - 1)
+            return nullptr;
+        auto out      = std::make_unique<ExtrusionPath>(p);
+        out->polyline = Polygon(pts).split_at_index(best);
+        out->polyline.clip_end(gap);
+        return out;
+    };
     for (const ExtrusionEntity *ee : ents) {
-        if (const auto *coll = dynamic_cast<const ExtrusionEntityCollection *>(ee))
+        const auto *coll = dynamic_cast<const ExtrusionEntityCollection *>(ee);
+        if (coll != nullptr && coll->no_sort) {
+            // ordine salvato, come lo ha costruito il generatore del support
+            for (const ExtrusionEntity *ch : coll->entities) {
+                if (ch->role() == erIroning)
+                    continue; // l'ironing del support si stampa a fine layer
+                if (const auto *cc = dynamic_cast<const ExtrusionEntityCollection *>(ch))
+                    gcode += this->extrude_support(*cc, m_sp_support_role);
+                else if (const auto *p = dynamic_cast<const ExtrusionPath *>(ch); p != nullptr && ! p->is_force_no_extrusion()) {
+                    const std::unique_ptr<ExtrusionPath> r = reopened(*p);
+                    gcode += this->extrude_entity(r ? *r : *p, "support material", -1.);
+                } else
+                    gcode += this->extrude_entity(*ch, "support material", -1.);
+            }
+        } else if (coll != nullptr)
             gcode += this->extrude_support(*coll, m_sp_support_role);
         else
             gcode += this->extrude_entity(*ee, "support material", -1.);
