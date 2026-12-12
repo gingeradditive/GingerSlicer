@@ -141,6 +141,147 @@ ThickPolylines Fill::fill_surface_arachne(const Surface* surface, const FillPara
     return thick_polylines_out;
 }
 
+// Ginger surface_start_at_wall: order a concentric / spiral surface outside-in, its gap fill included,
+// so the surface starts next to the wall and ends at its centre. Depth is the distance from the island
+// outline: the outermost ring and the rim end of a spiral are shallow, the centre is deep.
+// Ginger surface_start_at_wall + connect top / bottom surface: the spiral, the pieces the outline cut off
+// at the rim and the gap fill come out of the ordering one or two widths apart, and every hop is a stop:
+// retraction, lift and restart. Consecutive pieces closer than 1.5 line widths are joined by an extruded
+// link (with the surface's own flow) when the link stays inside the island, so the surface becomes one
+// path from the rim to the centre, like the fused concentric rings.
+static void link_spiral_pieces(ExtrusionEntitiesPtr &entities, const ExPolygon &island)
+{
+    // A copy of the surface flow: the paths themselves are moved into the runs below.
+    std::optional<ExtrusionPath> surface;
+    for (const ExtrusionEntity *ee : entities)
+        if (const auto *p = dynamic_cast<const ExtrusionPath *>(ee); p != nullptr && p->role() != erGapFill) {
+            surface.emplace(p->role(), p->mm3_per_mm, p->width, p->height);
+            break;
+        }
+    if (! surface || entities.size() < 2)
+        return;
+    const double     max_link = 1.5 * scale_(double(surface->width));
+    const ExPolygons inside   = offset_ex(island, float(0.5 * scale_(double(surface->width))));
+    auto link_ok = [&](const Point &a, const Point &b) {
+        if ((b - a).cast<double>().norm() > max_link)
+            return false;
+        const Point mid((a + b) / 2);
+        return std::any_of(inside.begin(), inside.end(), [&mid](const ExPolygon &ex) { return ex.contains(mid); });
+    };
+    ExtrusionEntitiesPtr out;
+    ExtrusionMultiPath  *run = nullptr;
+    for (ExtrusionEntity *ee : entities) {
+        auto *path = dynamic_cast<ExtrusionPath *>(ee);
+        auto *mp   = dynamic_cast<ExtrusionMultiPath *>(ee);
+        if (path == nullptr && mp == nullptr) {
+            out.emplace_back(ee); // not expected in a spiral surface: kept as it is
+            run = nullptr;
+            continue;
+        }
+        if (run != nullptr && link_ok(run->last_point(), ee->first_point())) {
+            ExtrusionPath link(surface->role(), surface->mm3_per_mm, surface->width, surface->height);
+            link.polyline.points = { run->last_point(), ee->first_point() };
+            run->paths.emplace_back(std::move(link));
+        } else {
+            out.emplace_back(run = new ExtrusionMultiPath());
+        }
+        if (path != nullptr)
+            run->paths.emplace_back(std::move(*path));
+        else
+            append(run->paths, std::move(mp->paths));
+        delete ee;
+    }
+    entities = std::move(out);
+}
+
+static void order_surface_outside_in(ExtrusionEntitiesPtr &entities, const ExPolygon &island, double spacing, bool connect)
+{
+    if (entities.empty())
+        return;
+    const AABBTreeLines::LinesDistancer<Line> outline(to_lines(island));
+    auto depth = [&outline](const Point &p) { return outline.distance_from_lines<false>(p); };
+    const bool has_loops = std::any_of(entities.begin(), entities.end(),
+        [](const ExtrusionEntity *ee) { return dynamic_cast<const ExtrusionLoop*>(ee) != nullptr; });
+    if (! has_loops) {
+        // Spiral: one long path from the centre out, the pieces the outline cut off at the rim and the
+        // gap fill at both ends. The greedy chain links them into one sequence whose ends are the centre
+        // and the rim; it is run from the rim end.
+        chain_and_reorder_extrusion_entities(entities, nullptr);
+        if (depth(entities.front()->first_point()) > depth(entities.back()->last_point())) {
+            std::reverse(entities.begin(), entities.end());
+            for (ExtrusionEntity *ee : entities)
+                ee->reverse();
+        }
+        if (connect)
+            link_spiral_pieces(entities, island);
+        return;
+    }
+    // Concentric: one band per ring pitch, outermost band first, nearest piece first within a band. The
+    // gap fill between two rings falls in their band, so nothing is left for a trip back outwards.
+    struct Item { ExtrusionEntity *ee; long band; Points pts; bool loop; };
+    std::vector<Item> items;
+    items.reserve(entities.size());
+    const double pitch = std::max(scale_(spacing), double(SCALED_EPSILON));
+    for (ExtrusionEntity *ee : entities) {
+        Item it { ee, 0, {}, dynamic_cast<const ExtrusionLoop*>(ee) != nullptr };
+        ee->collect_points(it.pts);
+        double d = std::numeric_limits<double>::max();
+        const size_t stride = std::max<size_t>(1, it.pts.size() / 64);
+        for (size_t k = 0; k < it.pts.size(); k += stride)
+            d = std::min(d, depth(it.pts[k]));
+        it.band = it.pts.empty() ? 0 : long(d / pitch);
+        items.emplace_back(std::move(it));
+    }
+    ExtrusionEntitiesPtr ordered;
+    ordered.reserve(items.size());
+    std::vector<char> done(items.size(), 0);
+    std::optional<Point> cur;
+    for (size_t n = 0; n < items.size(); ++ n) {
+        long band = std::numeric_limits<long>::max();
+        for (size_t i = 0; i < items.size(); ++ i)
+            if (! done[i])
+                band = std::min(band, items[i].band);
+        size_t best = size_t(-1);
+        double best_d = std::numeric_limits<double>::max();
+        bool   flip = false;
+        for (size_t i = 0; i < items.size(); ++ i) {
+            if (done[i] || items[i].band != band)
+                continue;
+            if (! cur) { best = i; break; }
+            const Item &it = items[i];
+            if (it.loop) {
+                // A loop is entered at its point nearest to the nozzle (GCode::extrude_loop).
+                for (const Point &p : it.pts)
+                    if (const double d = (p - *cur).cast<double>().squaredNorm(); d < best_d) { best_d = d; best = i; flip = false; }
+            } else {
+                const double d0 = (it.ee->first_point() - *cur).cast<double>().squaredNorm();
+                const double d1 = (it.ee->last_point()  - *cur).cast<double>().squaredNorm();
+                const bool   rev = d1 < d0 && it.ee->can_reverse();
+                if (const double d = rev ? d1 : d0; d < best_d) { best_d = d; best = i; flip = rev; }
+            }
+        }
+        if (best == size_t(-1))
+            break;
+        done[best] = 1;
+        if (flip)
+            items[best].ee->reverse();
+        ordered.emplace_back(items[best].ee);
+        if (! items[best].loop) {
+            cur = items[best].ee->last_point();
+        } else if (cur) {
+            // A loop ends where it is entered: at its point nearest to the nozzle.
+            Point  entry  = items[best].pts.front();
+            double near_d = std::numeric_limits<double>::max();
+            for (const Point &p : items[best].pts)
+                if (const double d = (p - *cur).cast<double>().squaredNorm(); d < near_d) { near_d = d; entry = p; }
+            cur = entry;
+        } else {
+            cur = items[best].ee->first_point();
+        }
+    }
+    entities = std::move(ordered);
+}
+
 // BBS: this method is used to fill the ExtrusionEntityCollection. It call fill_surface by default
 void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& params, ExtrusionEntitiesPtr& out)
 {
@@ -226,6 +367,13 @@ void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& para
 
         // Orca: run gap fill
         this->_create_gap_fill(surface, params, eec);
+
+        // Ginger surface_start_at_wall: a fixed order, or the chainer at G-code export (end of the greedy
+        // chain nearer the nozzle) would again start at the centre, one island radius from the wall.
+        if (params.start_at_wall) {
+            order_surface_outside_in(eec->entities, surface->expolygon, this->spacing, params.connect_polygons);
+            eec->no_sort = true;
+        }
     }
 }
 

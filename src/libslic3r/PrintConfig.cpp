@@ -2511,6 +2511,21 @@ void PrintConfigDef::init_fff_params()
     def->mode       = comAdvanced;
     def->set_default_value(new ConfigOptionInt(6));
 
+    // Ginger: concentric and spiral surfaces otherwise start at their centre, one island radius away
+    // from where the wall ended (an unretractable pellet travel, and the smallest rings laid first).
+    def             = this->add("surface_start_at_wall", coBool);
+    def->label      = L("Start surfaces at the wall");
+    def->category   = L("Strength");
+    def->tooltip    = L("Print the concentric and Archimedean chords patterns of the top, bottom and internal "
+                        "solid surfaces from the outside in, starting next to where the wall ended. "
+                        "Without it these patterns often start at the centre of the island, after a travel as "
+                        "long as its radius, and lay the smallest rings first. A spiral on a round surface is "
+                        "turned so that it starts where the wall ended; on other shapes the seam of the last "
+                        "wall is moved to the outer end of the spiral instead. With Connect top / bottom "
+                        "surface the pieces of a spiral surface are also joined into one path.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     // Ginger: il solido interno smette di essere una feature a se' e diventa top/bottom a tutti gli
     // effetti - eredita pattern, densita', flusso e, tramite il ruolo, velocita' e accelerazione. Top e
     // solido interno contigui diventano cosi' UNA toppa con un percorso solo, invece di due feature

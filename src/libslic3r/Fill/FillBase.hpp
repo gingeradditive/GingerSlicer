@@ -81,6 +81,9 @@ struct FillParams
     // Qui ci sono le sue polilinee di sparse; il solver preferisce, a pari costo, la selezione che
     // le ricalca. Popolato solo con connect_infill, che per questo riempie i layer in fila.
     const Polylines *prev_cover     { nullptr };
+    // Ginger surface_start_at_wall: a concentric / spiral solid surface is emitted outside-in in a fixed
+    // order (gap fill included), so it starts at the wall instead of at the island centre.
+    bool        start_at_wall          { false };
 
     // Length of an infill anchor along the perimeter.
     // 1000mm is roughly the maximum length line that fits into a 32bit coord_t.

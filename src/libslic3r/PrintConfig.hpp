@@ -1025,6 +1025,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloatOrPercent,       concentric_max_bead_width))
     ((ConfigOptionFloatOrPercent,       concentric_min_hairpin_width))
     ((ConfigOptionInt,                  concentric_band_beads))
+    ((ConfigOptionBool,                 surface_start_at_wall))
 ((ConfigOptionBool,                 route_infill))
     ((ConfigOptionBool,                 solid_infill_as_top))
     ((ConfigOptionBool,                 wall_rib_seam))

@@ -270,6 +270,8 @@ struct SurfaceFillParams
     int   multiline = 1;
     // Connect infill lines along the inner wall into a single continuous path (Cura-style).
     bool  connect_polygons = false;
+    // Ginger surface_start_at_wall (FillParams::start_at_wall).
+    bool  start_at_wall = false;
     // Don't adjust spacing to fill the space evenly.
 //    bool        	dont_adjust = false;
     // Length of the infill anchor along the perimeter line.
@@ -320,6 +322,7 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL(density);
 		RETURN_COMPARE_NON_EQUAL(multiline);
 		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, connect_polygons);
+		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, start_at_wall);
 //		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, dont_adjust);
 		RETURN_COMPARE_NON_EQUAL(anchor_length);
 		RETURN_COMPARE_NON_EQUAL(anchor_length_max);
@@ -352,6 +355,7 @@ struct SurfaceFillParams
 				this->density   		== rhs.density   		&&
 				this->multiline             == rhs.multiline    &&
 				this->connect_polygons      == rhs.connect_polygons &&
+				this->start_at_wall         == rhs.start_at_wall &&
 //				this->dont_adjust   	== rhs.dont_adjust 		&&
 				this->anchor_length  	== rhs.anchor_length    &&
 				this->anchor_length_max == rhs.anchor_length_max &&
@@ -1045,6 +1049,10 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                         params.solid_infill_speed = 0.f;
                     }
                 }
+                // Ginger: decided on the final pattern, so the flag never splits surface groups whose
+                // pattern it does not act on.
+                params.start_at_wall = region_config.surface_start_at_wall.value && surface.is_solid() && ! is_bridge &&
+                    (params.pattern == ipConcentric || params.pattern == ipArchimedeanChords);
 
 				// Calculate flow spacing for infill pattern generation.
 		        if (surface.is_solid() || is_bridge) {
@@ -1433,6 +1441,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         params.density 		     = float(0.01 * surface_fill.params.density);
         params.multiline         = surface_fill.params.multiline;
         params.connect_polygons  = surface_fill.params.connect_polygons;
+        params.start_at_wall     = surface_fill.params.start_at_wall && surface_fill.params.pattern != ipConcentricInternal;
 		params.dont_adjust		 = false; //  surface_fill.params.dont_adjust;
         params.anchor_length     = surface_fill.params.anchor_length;
 		params.anchor_length_max = surface_fill.params.anchor_length_max;

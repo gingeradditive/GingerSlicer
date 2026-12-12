@@ -655,6 +655,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
                               (conc_bot && config->opt_bool("connect_bottom_surface") && has_bottom_shell);
         toggle_field("concentric_even_beads", even_ok);
     }
+    toggle_field("surface_start_at_wall", has_solid_infill);
     toggle_field("top_surface_density", has_top_shell);
     toggle_field("bottom_surface_density", has_bottom_shell);
 

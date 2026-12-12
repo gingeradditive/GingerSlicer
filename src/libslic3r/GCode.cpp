@@ -5608,6 +5608,165 @@ static bool infill_connection_min_cost(const ExtrusionEntitiesPtr &infills, cons
     return found;
 }
 
+// Ginger surface_start_at_wall: a concentric or spiral surface stored outside-in by FillBase
+// (order_surface_outside_in). It must be entered at its first entity, next to the outline: from the
+// other end it would start at the centre of the island. `spiral_only` keeps only Archimedean chords, whose
+// entry (the outer end of the spiral) is fixed by the geometry.
+static bool is_surface_from_wall(const ExtrusionEntityCollection &eec, const PrintRegionConfig &region_config, bool spiral_only)
+{
+    if (! region_config.surface_start_at_wall || ! eec.no_sort || eec.entities.empty())
+        return false;
+    auto ordered = [spiral_only](InfillPattern p) {
+        return p == ipArchimedeanChords || (! spiral_only && p == ipConcentric);
+    };
+    // The chain may start with gap fill, also inside a linked run (connect top / bottom surface): the
+    // surface role is the first other one.
+    ExtrusionRole role = erNone;
+    for (const ExtrusionEntity *ee : eec.entities) {
+        if (const auto *mp = dynamic_cast<const ExtrusionMultiPath *>(ee)) {
+            for (const ExtrusionPath &p : mp->paths)
+                if (p.role() != erGapFill) { role = p.role(); break; }
+        } else if (ee->role() != erGapFill)
+            role = ee->role();
+        if (role != erNone)
+            break;
+    }
+    return (role == erBottomSurface  && ordered(region_config.bottom_surface_pattern.value)) ||
+           (role == erTopSolidInfill && ordered(region_config.top_surface_pattern.value)) ||
+           (role == erSolidInfill    && ordered(region_config.internal_solid_infill_pattern.value));
+}
+
+static bool is_spiral_surface(const ExtrusionEntityCollection &eec, const PrintRegionConfig &region_config)
+{
+    return ! eec.entities.empty() && dynamic_cast<const ExtrusionLoop *>(eec.entities.front()) == nullptr &&
+           is_surface_from_wall(eec, region_config, true);
+}
+
+// Turning a spiral surface about the centre of its island moves its entry to any point of the rim, so the
+// spiral can start where the wall ended without moving the seam. The turned fill covers the same area only
+// where the area is invariant under the turn (a disc, a ring): checked by turning sample points of the fill
+// and requiring each to land within 3/4 of a line width of an original path or wall. The walls are part of
+// the reference because without gap fill the last spiral turn leaves a crescent up to one line wide
+// against them; they also give the centre, which the extent of the spiral alone misses by up to half a
+// line.
+class SpiralTurn {
+public:
+    SpiralTurn(const ExtrusionEntityCollection &eec, const ExtrusionEntitiesPtr &walls)
+    {
+        Lines  lines;
+        Points all;
+        Points wall_pts;
+        bool   arcs = false;
+        for (const ExtrusionEntity *w : walls) {
+            Points pts;
+            w->collect_points(pts);
+            for (size_t i = 1; i < pts.size(); ++ i)
+                if (pts[i - 1] != pts[i])
+                    lines.emplace_back(pts[i - 1], pts[i]);
+            if (dynamic_cast<const ExtrusionLoop *>(w) != nullptr && pts.size() > 2 && pts.front() != pts.back())
+                lines.emplace_back(pts.back(), pts.front()); // close the loop
+            append(wall_pts, std::move(pts));
+        }
+        auto take_path = [this, &arcs](const ExtrusionPath &path) {
+            arcs |= ! path.polyline.fitting_result.empty();
+            if (m_tol == 0. && path.role() != erGapFill)
+                m_tol = 0.75 * scale_(double(path.width));
+        };
+        for (const ExtrusionEntity *ee : eec.entities) {
+            if (const auto *path = dynamic_cast<const ExtrusionPath *>(ee))
+                take_path(*path);
+            else if (const auto *mp = dynamic_cast<const ExtrusionMultiPath *>(ee))
+                for (const ExtrusionPath &p : mp->paths)
+                    take_path(p);
+            else
+                arcs = true; // nothing else is expected in a spiral surface: leave it alone
+            Points pts;
+            ee->collect_points(pts);
+            for (size_t i = 1; i < pts.size(); ++ i)
+                if (pts[i - 1] != pts[i]) // a linked run repeats the joint point
+                    lines.emplace_back(pts[i - 1], pts[i]);
+            append(all, std::move(pts));
+        }
+        if (arcs || all.empty() || m_tol <= 0.)
+            return;
+        m_centre = BoundingBox(wall_pts.empty() ? all : wall_pts).center();
+        // The spiral starts from a hole about one line wide at its centre (filled only by gap fill): turned,
+        // the hole turns with it, so the samples within two line widths of the centre are not checked.
+        const double hole2 = sqr(2. * m_tol / 0.75);
+        const size_t stride = std::max<size_t>(1, all.size() / 4000);
+        for (size_t i = 0; i < all.size(); i += stride)
+            if ((all[i] - m_centre).cast<double>().squaredNorm() >= hole2)
+                m_samples.emplace_back(all[i]);
+        m_paths = AABBTreeLines::LinesDistancer<Line>(std::move(lines));
+        m_ok    = ! m_samples.empty(); // nothing outside the centre hole: no evidence that it may be turned
+    }
+
+    bool valid(double angle) const
+    {
+        if (! m_ok)
+            return false;
+        for (Point p : m_samples) {
+            p.rotate(angle, m_centre);
+            if (m_paths.distance_from_lines<false>(p) > m_tol)
+                return false;
+        }
+        return true;
+    }
+    // Invariant under any turn: the decision has to be taken before the wall, whose end is not known yet.
+    bool round() const
+    {
+        for (const double a : { 0.7, 1.9, 2.8, 3.9, 5.1 })
+            if (! valid(a))
+                return false;
+        return true;
+    }
+    // Turn that brings `entry` onto the direction of `target` as seen from the centre.
+    double angle_to(const Point &entry, const Point &target) const
+    {
+        const Vec2d e = (entry - m_centre).cast<double>();
+        const Vec2d t = (target - m_centre).cast<double>();
+        return std::atan2(t.y(), t.x()) - std::atan2(e.y(), e.x());
+    }
+    std::unique_ptr<ExtrusionEntityCollection> turned(const ExtrusionEntityCollection &eec, double angle) const
+    {
+        std::unique_ptr<ExtrusionEntityCollection> out(static_cast<ExtrusionEntityCollection *>(eec.clone()));
+        for (ExtrusionEntity *ee : out->entities) {
+            if (auto *path = dynamic_cast<ExtrusionPath *>(ee))
+                path->polyline.rotate(angle, m_centre);
+            else if (auto *mp = dynamic_cast<ExtrusionMultiPath *>(ee))
+                for (ExtrusionPath &p : mp->paths)
+                    p.polyline.rotate(angle, m_centre);
+        }
+        return out;
+    }
+
+private:
+    bool                                m_ok  = false;
+    double                              m_tol = 0.;
+    Point                               m_centre;
+    Points                              m_samples;
+    AABBTreeLines::LinesDistancer<Line> m_paths;
+};
+
+// Entry nearest to `from` among the island's spiral surfaces that cannot be turned (not round): the seam
+// of the last wall goes there instead, as the only way left to avoid a travel up to a diameter long.
+static bool spiral_surface_entry(const ExtrusionEntitiesPtr &infills, const ExtrusionEntitiesPtr &walls,
+                                 const PrintRegionConfig &region_config, const Point &from, Point &entry)
+{
+    double best = std::numeric_limits<double>::max();
+    for (const ExtrusionEntity *ie : infills) {
+        const auto *eec = dynamic_cast<const ExtrusionEntityCollection *>(ie);
+        if (eec == nullptr || ! is_spiral_surface(*eec, region_config) || SpiralTurn(*eec, walls).round())
+            continue;
+        const Point &p = eec->entities.front()->first_point();
+        if (const double d = (p - from).cast<double>().squaredNorm(); d < best) {
+            best  = d;
+            entry = p;
+        }
+    }
+    return best < std::numeric_limits<double>::max();
+}
+
 // Extrude perimeters: Decide where to put seams (hide or align seams).
 std::string GCode::extrude_perimeters(const Print &print, const std::vector<ObjectByExtruder::Island::Region> &by_region, bool is_first_layer, bool is_infill_first, const Point* next_island_target)
 {
@@ -6221,6 +6380,13 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                         seam_ptr = &seam;
                     }
                 }
+                // Ginger surface_start_at_wall: a round spiral surface is turned onto the wall end in
+                // extrude_infill; one that cannot be turned pulls the seam of the last wall onto its entry
+                // instead of starting up to a diameter away. A seam planned by the infill router
+                // (hook_pin) already knows where the infill starts.
+                if (is_last && ! is_infill_first && ! hook_pin && m_config.surface_start_at_wall &&
+                    spiral_surface_entry(region.infills, region.perimeters, m_config, this->last_pos(), seam))
+                    seam_ptr = &seam;
                 s_single_path_hook_loop = hook_pin;
                 // Ginger (2026-09-07, figure plate 3 di Davide, layer 127/183: "aprire il wall se il wall
                 // da stampare in cordone singolo ... e' vicino"): uno sperone di wall a cordone singolo
@@ -6387,6 +6553,9 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
         const ExtrusionLoop   *loop;   // != nullptr for closed loops (free entry anywhere)
         bool                   atomic; // no_sort collection: stored order, entered at first_point
         bool                   done;
+        // surface_start_at_wall surface (is_surface_from_wall): entered only at first_point, never
+        // reversed; its last point is the centre of the island
+        bool                   fixed = false;
     };
     std::vector<Unit> units;
     // Costo "proprio" di ogni corta = deviazione e ritorno dal vertice piu' vicino del maggiore
@@ -6403,7 +6572,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             if (c->entities.empty())
                 return;
             if (c->no_sort && sp_entity_has_ends(c)) {
-                units.push_back({ e, nullptr, true, false });
+                units.push_back({ e, nullptr, true, false, is_surface_from_wall(*c, m_config, false) });
                 return;
             }
             // Ginger (2026-09-08, knee z=163.8): una collezione ORDINABILE i cui path si concatenano
@@ -6480,6 +6649,8 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
         // ancora monotonico, ogni linea al contrario). Con il solo primo punto, i top con l'inizio
         // dal lato lontano dalla parete non avevano contatto con l'anello e finivano in catena
         // top -> top a fine layer (239 + 85 + 89 mm su un layer).
+        if (u.fixed)
+            return (u.ee->first_point() - from).cast<double>().norm();
         return std::min((u.ee->first_point() - from).cast<double>().norm(),
                         (u.ee->last_point()  - from).cast<double>().norm());
     };
@@ -6497,7 +6668,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
     // bottom del layer 2 assorbite da una vicina lasciavano le proprie dita per la fine del layer.
     static const int kMaxDepth = SinglePathEnv::get().depth;
     auto nearer_from_end = [this](const Unit &u) -> bool {
-        if (u.loop != nullptr) return false;
+        if (u.loop != nullptr || u.fixed) return false;
         const Point c = this->last_pos();
         return (u.ee->last_point() - c).cast<double>().squaredNorm() < (u.ee->first_point() - c).cast<double>().squaredNorm();
     };
@@ -6521,11 +6692,10 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                              u.ee->last_point().x() * SCALING_FACTOR, u.ee->last_point().y() * SCALING_FACTOR,
                              cur.x() * SCALING_FACTOR, cur.y() * SCALING_FACTOR, left);
             }
-            ExtrusionEntityCollection seq = ((u.ee->last_point() - cur).cast<double>().squaredNorm() <
-                                             (u.ee->first_point() - cur).cast<double>().squaredNorm())
-                                            ? ExtrusionEntityCollection(*eec) : eec->chained_path_from(cur);
-            if (&seq != eec && (u.ee->last_point() - cur).cast<double>().squaredNorm() <
-                               (u.ee->first_point() - cur).cast<double>().squaredNorm())
+            const bool from_end = ! u.fixed && (u.ee->last_point() - cur).cast<double>().squaredNorm() <
+                                               (u.ee->first_point() - cur).cast<double>().squaredNorm();
+            ExtrusionEntityCollection seq = from_end ? ExtrusionEntityCollection(*eec) : eec->chained_path_from(cur);
+            if (&seq != eec && from_end)
                 seq.reverse();
             // (La sospensione fra le linee di una collezione atomica e' stata provata e tolta: sul knee
             // ogni solido interno tirava dentro i vicini dopo OGNI linea, solido -> solido 5.9 -> 47 m.)
@@ -6581,7 +6751,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                             double best = std::numeric_limits<double>::max();
                             for (const ExtrusionPath &pp : u.loop->paths) for (const Point &pt : pp.polyline.points) { const double dd = (pt - cur).cast<double>().norm(); if (dd < best) { best = dd; vout = pt; } }
                         } else {
-                            const bool from_last = (u.ee->last_point() - cur).cast<double>().squaredNorm() < (u.ee->first_point() - cur).cast<double>().squaredNorm();
+                            const bool from_last = ! u.fixed && (u.ee->last_point() - cur).cast<double>().squaredNorm() < (u.ee->first_point() - cur).cast<double>().squaredNorm();
                             vout = from_last ? u.ee->first_point() : u.ee->last_point();
                         }
                         const double da = (cur - *anchor).cast<double>().norm();
@@ -6707,7 +6877,8 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             entries = samples[si];
         else {
             entries.emplace_back(sh.ee->first_point());
-            entries.emplace_back(sh.ee->last_point());
+            if (! sh.fixed)
+                entries.emplace_back(sh.ee->last_point());
         }
         if (entries.empty())
             return false;
@@ -6806,7 +6977,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             double bd = std::numeric_limits<double>::max();
             for (size_t i = 0; i < units.size(); ++ i)
                 if (in_tour[i] && ! gtaken[i])
-                    for (int r = 0; r < (units[i].loop != nullptr ? 1 : 2); ++ r) {
+                    for (int r = 0; r < (units[i].loop != nullptr || units[i].fixed ? 1 : 2); ++ r) {
                         Point e;
                         const Stop st { &units[i], r == 1 };
                         const double d = stop_cost(st, gp, e);
@@ -6858,7 +7029,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                 improved = false;
                 // Orientation flips.
                 for (size_t i = 0; i < n; ++ i)
-                    if (tour_out[i].u->loop == nullptr) {
+                    if (tour_out[i].u->loop == nullptr && ! tour_out[i].u->fixed) {
                         tour_out[i].rev = ! tour_out[i].rev;
                         const double c = eval_fixed(tour_out);
                         if (c < cur_cost - 1.) { cur_cost = c; improved = true; } else tour_out[i].rev = ! tour_out[i].rev;
@@ -6876,7 +7047,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                                     if (cand.size() == j) {
                                         for (size_t q = 0; q < len; ++ q) {
                                             Stop st = r == 0 ? tour_out[i + q] : tour_out[i + len - 1 - q];
-                                            if (r == 1 && st.u->loop == nullptr) st.rev = ! st.rev;
+                                            if (r == 1 && st.u->loop == nullptr && ! st.u->fixed) st.rev = ! st.rev;
                                             cand.push_back(st);
                                         }
                                     }
@@ -6885,7 +7056,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                                 if (cand.size() == j)
                                     for (size_t q = 0; q < len; ++ q) {
                                         Stop st = r == 0 ? tour_out[i + q] : tour_out[i + len - 1 - q];
-                                        if (r == 1 && st.u->loop == nullptr) st.rev = ! st.rev;
+                                        if (r == 1 && st.u->loop == nullptr && ! st.u->fixed) st.rev = ! st.rev;
                                         cand.push_back(st);
                                     }
                                 const double c = eval_fixed(cand);
@@ -6899,7 +7070,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                     for (size_t j = i + 1; j < n; ++ j) {
                         cand = tour_out;
                         std::reverse(cand.begin() + i, cand.begin() + j + 1);
-                        for (size_t k = i; k <= j; ++ k) if (cand[k].u->loop == nullptr) cand[k].rev = ! cand[k].rev;
+                        for (size_t k = i; k <= j; ++ k) if (cand[k].u->loop == nullptr && ! cand[k].u->fixed) cand[k].rev = ! cand[k].rev;
                         const double c = eval_fixed(cand);
                         if (c < cur_cost - 1.) { tour_out = cand; refresh_loop_in(tour_out); cur_cost = eval_fixed(tour_out); improved = true; break; }
                     }
@@ -7030,7 +7201,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             // Costo come fermata: inserimento piu' economico nel tour dei maggiori (ogni posizione,
             // entrambi i versi; dopo l'ultima fermata solo l'andata).
             double c_ins = std::numeric_limits<double>::max();
-            for (int r = 0; r < (U.loop != nullptr ? 1 : 2); ++ r)
+            for (int r = 0; r < (U.loop != nullptr || U.fixed ? 1 : 2); ++ r)
                 for (size_t k = 0; k < exits.size(); ++ k) {
                     Point ue, ux;
                     if (U.loop != nullptr) {
@@ -7079,9 +7250,20 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
         if (plan_next != nullptr)
             next_pts.emplace_back(*plan_next); // isola successiva nello stesso layer: la partenza va li'
         else if (this->m_layer != nullptr && this->m_layer->upper_layer != nullptr) {
+            const PrintRegionConfig *scan_cfg = nullptr;
             std::function<void(const ExtrusionEntity *)> scan = [&](const ExtrusionEntity *e) {
                 if (const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e)) {
-                    if (c->no_sort) { next_pts.emplace_back(c->first_point()); next_pts.emplace_back(c->last_point()); return; }
+                    // A fill collection may be empty (see process_layer): it has no first_point().
+                    if (c->entities.empty())
+                        return;
+                    if (c->no_sort) {
+                        next_pts.emplace_back(c->first_point());
+                        // A surface_start_at_wall surface is entered only at its first point: its last
+                        // point is the island centre.
+                        if (! is_surface_from_wall(*c, *scan_cfg, false))
+                            next_pts.emplace_back(c->last_point());
+                        return;
+                    }
                     for (const ExtrusionEntity *ch : c->entities) scan(ch);
                     return;
                 }
@@ -7095,10 +7277,12 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                 next_pts.emplace_back(e->first_point());
                 next_pts.emplace_back(e->last_point());
             };
-            for (const LayerRegion *lr : this->m_layer->upper_layer->regions())
+            for (const LayerRegion *lr : this->m_layer->upper_layer->regions()) {
+                scan_cfg = &lr->region().config();
                 for (const ExtrusionEntity *e : lr->fills.entities)
                     if (e->role() != erIroning)
                         scan(e);
+            }
         }
         auto try_start = [&](const Point &sp) {
             std::vector<Stop> t;
@@ -7139,7 +7323,8 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                     if (bd < std::numeric_limits<double>::max()) all_cands.emplace_back(bp);
                 } else {
                     all_cands.emplace_back(units[i].ee->first_point());
-                    all_cands.emplace_back(units[i].ee->last_point());
+                    if (! units[i].fixed)
+                        all_cands.emplace_back(units[i].ee->last_point());
                 }
             }
         {
@@ -7274,7 +7459,8 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                             entries.emplace_back(pts[k]);
                     } else {
                         entries.emplace_back(u.ee->first_point());
-                        entries.emplace_back(u.ee->last_point());
+                        if (! u.fixed)
+                            entries.emplace_back(u.ee->last_point());
                     }
                     // Unita' assegnata a questo maggiore: contatto anche oltre reach.
                     double bdist = assigned[size_t(&u - units.data())] == int(&un - units.data()) ? std::numeric_limits<double>::max() : reach;
@@ -7433,6 +7619,17 @@ std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectBy
                 chain_and_reorder_extrusion_entities(extrusions, &m_last_pos);
                 for (const ExtrusionEntity *fill : extrusions) {
                     auto *eec = dynamic_cast<const ExtrusionEntityCollection*>(fill);
+                    // Ginger surface_start_at_wall: a round spiral surface is turned so that it starts
+                    // where the wall ended (see SpiralTurn).
+                    std::unique_ptr<ExtrusionEntityCollection> spiral_turned;
+                    if (eec != nullptr && is_spiral_surface(*eec, m_config)) {
+                        const SpiralTurn turn(*eec, region.perimeters);
+                        const double     angle = turn.angle_to(eec->entities.front()->first_point(), m_last_pos);
+                        if (turn.valid(angle)) {
+                            spiral_turned = turn.turned(*eec, angle);
+                            eec           = spiral_turned.get();
+                        }
+                    }
                     if (eec) {
                         for (ExtrusionEntity *ee : eec->chained_path_from(m_last_pos).entities)
                             gcode += this->extrude_entity(*ee, extrusion_name);

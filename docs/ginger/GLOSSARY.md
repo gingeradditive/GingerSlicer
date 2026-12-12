@@ -442,6 +442,59 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   [0.85 nozzle, maximum]; narrow strips become a hairpin down to the hairpin width. Replaces the split candidate
   where on. The concentric fill's Arachne parameters are otherwise hard-coded: the process' Arachne settings
   (min bead width, distribution count, transitions) drive only the walls. See DFM "Even rings only".
+- **Start surfaces at the wall** (`surface_start_at_wall`, Strength › Top/bottom shells, off by
+  default) — Concentric and Archimedean chords on top, bottom and internal solid
+  surfaces. Without it these patterns usually start at the centre of the island: Orca's chainer links
+  the fill and its gap fill into one greedy chain and starts at whichever chain END is nearer the
+  nozzle, and one end is always the centre (measured on a 450 mm saucer bottom: 223 mm wall → centre
+  travel, then the smallest rings laid first). With it the fill collection gets a fixed outside-in order
+  (`order_surface_outside_in`, FillBase.cpp, after the gap fill so the gap fill takes part):
+  - concentric: rings stay closed (loops, entered at the point nearest the nozzle), ordered one ring
+    pitch band at a time from the outline inwards, nearest piece first inside a band;
+  - spiral: the greedy chain is kept and run from its end nearer the outline. That end is fixed by the
+    geometry, so at G-code export, once the wall has ended, the whole surface (spiral and gap fill) is
+    turned about the centre of the island's walls until its entry lies on the wall end (`SpiralTurn`,
+    GCode.cpp). The seam stays where the seam placer put it. A turned fill is valid only where the area
+    is invariant under the turn (disc, ring): sample points of the fill, turned, must each land within
+    3/4 of a line width of an original path or wall. Samples within two line widths of the centre are
+    not checked: the spiral starts from a hole about one line wide there (filled only by gap fill), and
+    the hole turns with the spiral; with gap fill off that hole alone made every disc fail the check
+    (450 mm saucer: one sample of ~2000, 4 mm from the centre, at exactly 3/4 width). An island with
+    no sample outside the hole is not turned. The walls are in the reference because with gap
+    fill off the last spiral turn leaves a crescent up to one line wide against them, and they give the
+    centre, which the extent of the spiral alone misses by up to half a line. Where they do not
+    (square, L, ...) the seam of the last wall is moved onto the entry instead
+    (`spiral_surface_entry`), unless the infill router has already planned the seam; there the seam
+    leaves its aligned position on the spiral layers.
+  - spiral + Connect top / bottom surface: after the ordering, consecutive pieces (rim crescent of gap
+    fill, spiral pieces cut off at the rim, the spiral, the centre gap fill) closer than 1.5 line widths
+    are joined by an extruded link with the surface flow, when the link midpoint is inside the island
+    grown by half a width (`link_spiral_pieces`, FillBase.cpp). The surface becomes one
+    `ExtrusionMultiPath` from the rim to the centre instead of a stop (retraction, lift, restart) per
+    piece. It needs Start surfaces at the wall: without the fixed order the pieces have no sequence to
+    link, and existing projects with Connect surface on a spiral keep their output. A link is a U-turn
+    like those of a connected rectilinear fill, so it adds material where the spiral is cut into short
+    pieces (small or narrow tops). There the unlinked pieces under-fill: on a figure with many small tops
+    the top surface volume is 78.4 cm³ unlinked, 96.8 cm³ linked, and 131.6 cm³ with monotonic on the
+    same surfaces. On the 450 mm saucer the links add 0.02 %.
+  - with the infill router (`route_infill`): the surface is one atomic unit that is entered only at its
+    first entity and never reversed (`Unit::fixed`, `is_surface_from_wall`, GCode.cpp); the router
+    otherwise enters an atomic collection from its nearer end, which for these surfaces is the centre.
+    The seam planning's look-ahead to the layer above likewise takes only the first point of such a
+    surface as a place where that layer can start.
+    The router plans the seam of the last wall onto the entry, so the spiral is not turned.
+  The flag is set only on the final pattern (Fill.cpp), so it never splits surface groups it does not
+  act on, and never reaches `ipConcentricInternal`. Octagram spiral is not included: clipped by a round
+  outline it falls into many petals (about 160 pieces per layer on the saucer) rather than one chain
+  from the rim to the centre, the chainer already starts it next to the wall, and a fixed order there
+  only adds travel (saucer bottom: 16.7 → 18.5 m). The rim ↔ centre crossing does not disappear: the
+  surface now ends at the centre, so the next layer starts one radius away (same saucer: 234 mm at the
+  layer change instead of 223 mm before the bottom). Its wall seam, equidistant from the centre, can
+  fall anywhere on a round wall, while the next layer's connected rectilinear solid always starts at
+  the same point: on that saucer the second layer's travel grows from 1207 to 1641 mm (layer change
+  included). What goes is the start at the centre: the wall → surface hop drops to 1-2 mm and the
+  smallest rings are laid last.
+
 - **Connect brim / Brim minimum length** (`brim_connect`, `brim_min_length`, Others › Brim, both off
   by default) — The brim is a set of closed rings, one per offset of the brim area (`makeBrimInfill`,
   Brim.cpp), printed as separate loops: one stop, z-hop and restart per ring on the first layer, where

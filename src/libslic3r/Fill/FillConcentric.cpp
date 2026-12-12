@@ -505,7 +505,8 @@ void FillConcentric::_fill_surface_single(
         // may enter anywhere - so its exit coincides with its entry and the return travel that a
         // clipped, open ring pays (the distance between its two ends) disappears. The seam gap is
         // applied at emission time by extrude_loop, so not clipping here never re-extrudes a seam.
-        if (! params.connect_polygons)
+        // surface_start_at_wall keeps them closed too: a loop is entered next to the nozzle.
+        if (! params.connect_polygons && ! params.start_at_wall)
             polylines_out[i].clip_end(this->loop_clipping);
         if (polylines_out[i].is_valid()) {
             if (j < i)
@@ -759,7 +760,7 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
         for (size_t i = firts_poly_idx; i < thick_polylines_out.size(); ++i) {
             // Ginger continuous_path: see the polyline branch above - a closed thick polyline makes
             // variable_width() emit an ExtrusionLoop instead of loose ExtrusionPaths.
-            if (! params.connect_polygons)
+            if (! params.connect_polygons && ! params.start_at_wall)
                 thick_polylines_out[i].clip_end(this->loop_clipping);
             if (thick_polylines_out[i].is_valid()) {
                 if (j < i)
