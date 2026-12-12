@@ -442,6 +442,14 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   [0.85 nozzle, maximum]; narrow strips become a hairpin down to the hairpin width. Replaces the split candidate
   where on. The concentric fill's Arachne parameters are otherwise hard-coded: the process' Arachne settings
   (min bead width, distribution count, transitions) drive only the walls. See DFM "Even rings only".
+- **Connect brim / Brim minimum length** (`brim_connect`, `brim_min_length`, Others › Brim, both off
+  by default) — The brim is a set of closed rings, one per offset of the brim area (`makeBrimInfill`,
+  Brim.cpp), printed as separate loops: one stop, z-hop and restart per ring on the first layer, where
+  the lift pulls the bead off the bed. Connect brim fuses the rings of each brim island into one closed
+  path with the splice of the concentric top / bottom (`single_path_splice_loops`, links inside the brim
+  area grown by half a line). Brim minimum length then drops the paths still shorter than the threshold
+  (tiny brim pieces around small features: a stop each, too short to stick). Support brim follows the
+  same options.
 
 - **Unfillable solid returns to sparse** (`return_unfillable_solid_to_sparse`, PrintObject.cpp, 2026-10-02/03)
   — The PART of an internal-solid region that its pattern cannot print is given back to the sparse at

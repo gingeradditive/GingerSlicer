@@ -1283,6 +1283,25 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.));
 
+    def = this->add("brim_connect", coBool);
+    def->label = L("Connect brim");
+    def->category = L("Support");
+    def->tooltip = L("Fuse the rings of each brim island into one closed path, as Connect top surface does with "
+                     "the concentric pattern: one start and one stop per island instead of one per ring.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("brim_min_length", coFloat);
+    def->label = L("Brim minimum length");
+    def->category = L("Support");
+    def->tooltip = L("Brim paths shorter than this are not printed (with Connect brim, measured after the rings "
+                     "are fused). Short brim pieces around small features cost a stop and a restart and are too "
+                     "short to stick to the bed. 0 keeps every path.");
+    def->sidetext = "mm";	// milimeters, don't need translation
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
     def = this->add("brim_ears", coBool);
     def->label = L("Brim ears");
     def->category = L("Support");
