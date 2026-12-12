@@ -7,7 +7,7 @@ namespace Slic3r::Arachne
 {
 
 /*!
- * Ginger (2026-10-09, poppot top, Davide: "dare piu' margine di spessore per fittare con anelli pari"). Beading for
+ * Ginger (poppot top: "dare piu' margine di spessore per fittare con anelli pari"). Beading for
  * a CONNECTED concentric fill: a closed path crosses every section an even number of times, so an odd bead count
  * leaves an open middle line (a stub or a blob in the top). Here the count is always EVEN, the even count whose
  * variable beads are nearest to the optimal width inside [min, max]; one bead only on a true sliver (two hairpin

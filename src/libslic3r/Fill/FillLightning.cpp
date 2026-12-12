@@ -99,16 +99,16 @@ void Filler::_fill_surface_single(
         for (const Polygon &h : expolygon.holes) ln_dump_points("LNISLEH", size_t(this->layer_id), h.points);
     }
 
-    // Ginger (2026-09-06, Davide): lightning a ml=2 in single path "alla Cura". Oggi l'anello attorno
+    // Ginger: lightning a ml=2 in single path "alla Cura". Oggi l'anello attorno
     // a ogni albero (multiline_fill) viene RIAPERTO dal ritaglio sull'area di sparse - alla radice e
     // ovunque un ramo corra accanto al muro - e il connettore deve richiuderlo lungo la parete: sul
     // figure plate 2 ci riesce una volta su tre (355 chiusi su 1755), il resto sono percorsi aperti,
     // anellini isolati attorno ai monconi e ponti nel vuoto. CuraEngine (multiplyInfill con
-    // zig_zaggify, il profilo di Davide) lavora per AREE: contorno interno meno la banda attorno agli
+    // zig_zaggify, il profilo voluto) lavora per AREE: contorno interno meno la banda attorno agli
     // alberi. I bordi delle tasche che restano sono anelli chiusi per costruzione, e includono da soli
     // i tratti lungo il muro fra un albero e l'altro (la lining). Poi il PolygonConnector fonde gli
     // anelli i cui fianchi corrono entro mezza linea: qui lo fa la splice. Sonda: GINGER_LN_POCKETS=1.
-    // Default ON dal 2026-09-06 (decisione di Davide): misurato su knee, figure plate 2/3 e stool LN80
+    // Default ON: misurato su knee, figure plate 2/3 e stool LN80
     // sempre pari o meglio del connettore (capi nel vuoto 0, aria ~0, lining sul 98% del contorno).
     // GINGER_LN_POCKETS=0 torna al percorso vecchio (multiline_fill + ritaglio + connettore).
     static const bool ln_pockets = [] { const char *v = ::getenv("GINGER_LN_POCKETS"); return v == nullptr || std::atoi(v) != 0; }();
@@ -198,7 +198,7 @@ void Filler::_fill_surface_single(
             static const bool ln_nosplice = ::getenv("GINGER_LN_NOSPLICE") != nullptr;
             // GINGER_LN_ISLAND=1: isola verbatim (misurata peggio: i raccordi lungo il muro cadono
             // sul contorno, caso collineare degenere del clip -> "fuori isola"). =2 (2026-09-06,
-            // figure plate 3 di Davide): isola DILATATA di mezzo cordone, come island_region_grown
+            // figure plate 3): isola DILATATA di mezzo cordone, come island_region_grown
             // del connettore: i raccordi sul bordo passano, un raccordo che attraversa una parete
             // interna (due anelli ai lati opposti di un muro: layer 93, due rotaie attraverso il
             // muro) resta fuori di almeno un cordone e viene rifiutato.

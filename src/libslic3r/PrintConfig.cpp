@@ -2434,7 +2434,7 @@ void PrintConfigDef::init_fff_params()
     // Ginger (2026-10-02): la connessione delle superfici, staccata da connect_infill. Prima connect_infill
     // valeva anche per top, bottom e solido interno, e la GUI lo spegneva guardando solo il pattern dello
     // sparse: con uno sparse non connettibile il campo era grigio ma continuava ad agire sulle superfici.
-    // Il solido interno segue la superficie di top (Davide): con solid_infill_as_top lo diventa comunque.
+    // Il solido interno segue la superficie di top: con solid_infill_as_top lo diventa comunque.
     def             = this->add("connect_top_surface", coBool);
     def->label      = L("Connect top surface");
     def->category   = L("Strength");

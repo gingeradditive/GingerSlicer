@@ -297,7 +297,7 @@ the one the router pays (the greedy virtual pairing takes the closest pair), the
 absorbed by layer alternation. A post-filter walks the best ~256 quads and picks the first
 whose small pair is actually EXTRUDABLE as a Z-bridge: chord inside the island, not riding any
 fragment, within the bridge gate (22 line widths). At emission the virtual edge becomes a real
-diagonal bead - Davide's sketched zigzag, endpoints on the boundary, transverse to the chords -
+diagonal bead - a sketched zigzag, endpoints on the boundary, transverse to the chords -
 fusing the two trails into ONE open path whose far mouth the arrival alternation absorbs.
 Results (stool, grid 5%): travels 122/17.0m -> 26/3.27m, air 47m -> 0, doubled beads 212 -> 0,
 wall-to-infill 5.05 -> 2.50mm, and sparse SHRINKS 736 -> 688m (the weld/attach machinery is
@@ -346,14 +346,14 @@ vertex, whose arc carries the seam gap. (See also the merge veto below.) "Small"
 1.5 widths (by arc length, V-shaped arcs survived). Same segments, different order; loops whose tail
 used to be shorter than two seam gaps now get their gap (they were printed closed).
 
-**Support trees are stops of the island tour, the wall is never suspended** (GCode.cpp, 2026-10-11, sedile, Davide:
+**Support trees are stops of the island tour, the wall is never suspended** (GCode.cpp, sedile:
 "il wall deve essere stampato tutto insieme"). With Minimum travels the support is deferred; without a routed infill
 it used to be printed by the wall walk, suspended mid-loop at the vertex nearest the trees, then every tree and the
 return (sedile with supports: 648/649 layers, 143 m of returns, the two halves of the outer wall ~1 min apart). Now
 each support entity is a stop of `order_islands_tour`, and on layers with such stops the remaining tour is re-planned
 from the real head position after every stop (an island is a point to the tour, but a big island is left from the
-far side). Support always RETRACTS like every other feature (pellet oozes;
-Davide): the upstream rule in `needs_retraction` that skipped the retraction for travels inside a support island /
+far side). Support always RETRACTS like every other feature (pellet oozes):
+the upstream rule in `needs_retraction` that skipped the retraction for travels inside a support island /
 inner-tree base area is removed (it fired on the plain support path; on the deferred one it never did). Sedile
 with supports: travel 811 -> 540 m, outer walls split by support 624 -> 0, print 25h06 -> 24h31 (the retractions
 inside trees cost ~0.47 h over a version that skipped them). Cost: figure_production plate 3 with route_infill OFF
@@ -467,7 +467,7 @@ improves.
   island's exit (closest-point chain, `GCode.cpp`).
 - The single-path router (`GCode.cpp`, `route_infill`, `extrude_infill_routed`) orders an
   island's infill as one spatial walk; suspension lets a unit be entered, left for a touching
-  feature, and resumed at the same vertex. Since 2026-09-07 (figure plate 3, Davide: "un travel
+  feature, and resumed at the same vertex. Since the figure plate 3 case ("un travel
   di 317 mm ai primi layer e' la prima causa di layer shift"):
   - suspension applies to closed loops AND open paths (the monotonic sweep of a bottom/top is one
     polyline of metres: its side patches are printed as it passes, layer 2 max hop 317 -> 48 mm);
@@ -518,7 +518,7 @@ improves.
     / support as tour stops / plus re-opened outer ring: travels >= 3 mm 9663 / 10665 / 9210 / 8414,
     screw law restarts 9800 / 11068 / 9799 / 8682, estimated time 26h08 / 27h59 / 26h05 / 25h11;
     infill -> support -> infill sequences 0 / 1358 / 0 / 0; extruded volume per role unchanged.
-  - ADAPTIVE, no thresholds (2026-09-08, Davide: "le N cordoni non hanno senso su 1 m^2; una feature
+  - ADAPTIVE, no thresholds ("le N cordoni non hanno senso su 1 m^2; una feature
     fuori N cordoni puo' costare 60 cm"): a short unit outside the 12 w reach is no longer sent to the
     tour by default. Its two options are priced in mm on this layer: as a CONTACT of the nearest
     suspendable major (deviation from its nearest vertex and return, 2 d) or as a tour STOP (cheapest
@@ -547,7 +547,7 @@ improves.
     2.9 -> 0.26 s, the 5-hour case 173 s; travel unchanged (plate 3 34.3 -> 34.0 m, stool identical;
     the knee 41.7 -> 38.0 m measured on the same build also contains the parallel session's Fill/
     change - closed concentric rings for narrow tops - which is where that gain belongs).
-  - INTERNAL SOLID INHERITS FROM THE TOP (2026-09-08, Davide: "un accoppiamento che il cliente
+  - INTERNAL SOLID INHERITS FROM THE TOP ("un accoppiamento che il cliente
     finale non trovera' mai"): the role promotion internal solid -> top (Fill.cpp, ~line 983) used
     to fire only when the profile happened to have identical pattern, flow, speed and
     acceleration for the two; with Orca's defaults it never fired and the two contiguous features
@@ -565,7 +565,7 @@ improves.
     (decided 2026-09-08 with the parallel session, same choice as Cura's infill.cpp:117). Knee, the
     parallel session's metric for continuity: 47.2 m before any of this, 44.0 with closed rings,
     43.4 with the fusion, 28.1 with the inheritance (-40%).
-  - SLICING TIME (2026-09-08 evening, Davide: "analisi prima del refactor"): plate 3 was 53 s
+  - SLICING TIME ("analisi prima del refactor"): plate 3 was 53 s
     (load 2, slice 4, shells 7, ribs 4, FILL 22 on one thread, export 11). Inside the fill the
     lightning band `offset(..., jtRound, 3., etOpenRound)` passed 3 as the fourth argument, which
     ClipperUtils uses as the ArcTolerance for round joins - in scaled units, i.e. 3 nm - so every
@@ -836,7 +836,7 @@ schedule driver — massive short parts cool layer-bound, thin tall parts print 
 | `GINGER_FUSION_RES_W=<n>` | — | scales the fused rings' simplification tolerance (default 1 = `resolution` clamped to spacing/500; 0 = no simplification) |
 | `GINGER_DETERMINISM_PROBE=1` | `[DET]` per step, per object | why two identical slices differ: hashes slices/perimeters/fill surfaces/rib plan/fills after every pipeline step, ordered **and** commutative, so a permutation is told apart from a geometric change. Slice twice, diff the streams, first differing line names the step |
 | `GINGER_SPCUT_Z=<z>` | per-hole detail near one z | racetrack cut inspection |
-| `GINGER_LN_POCKETS=0` | — | opt-OUT (default ON since 2026-09-06, Davide): Lightning `ml = 2` single path built Cura-style from AREAS. Band = trees offset by ±spacing/2; pockets = sparse area minus band; the pocket boundaries are the printed rings (tree rails + wall lining, closed by construction), then `single_path_splice_loops` merges adjacent rings. Replaces multiline_fill + crop + connector for those islands. The sparse-area boundary is used as is: it already IS the lining axis (pulled in half a spacing less the overlap), unlike Cura's inner_contour (wall flank), so no further inset — an inset detached the lining from the wall and erased every arm narrower than a spacing (knee −14 % sparse) |
+| `GINGER_LN_POCKETS=0` | — | opt-OUT (default ON): Lightning `ml = 2` single path built Cura-style from AREAS. Band = trees offset by ±spacing/2; pockets = sparse area minus band; the pocket boundaries are the printed rings (tree rails + wall lining, closed by construction), then `single_path_splice_loops` merges adjacent rings. Replaces multiline_fill + crop + connector for those islands. The sparse-area boundary is used as is: it already IS the lining axis (pulled in half a spacing less the overlap), unlike Cura's inner_contour (wall flank), so no further inset — an inset detached the lining from the wall and erased every arm narrower than a spacing (knee −14 % sparse) |
 | `GINGER_LN_OPEN=1` | — | with pockets: morphological opening of the area by half a bead (`offset2_ex`) so arms narrower than one bead get no pair of overlapping rails (knee: doubled sparse 9.3 % → 1.9 %, but −13 % sparse and travel 2.5 → 7.3 m). Not default |
 | `GINGER_LN_DEBUG=1` | `[LNISLE] [LNISLEC] [LNISLEH]` every expolygon entering the Lightning filler (bbox, tree count, contour); `[LNPOCK] [LNTREE] [LNBAND] [LNINNER] [LNAREA] [LNRING]` per pockets island | pockets bisection. Coordinates are in the OBJECT frame (G-code is in the bed frame); parallel threads interleave stderr — split lines on the `[LN` tags |
 | `GINGER_SP_SEAM_LOOKAHEAD=<w>` / `GINGER_SP_TOUCH_W=<beads>` | `[SPHOOK] seam ...` | wall seam choice with ribs (2026-09-06): candidates = this layer's rib anchors, the upper layer's rib anchors, the infill entry nearest the head; cost = arrival travel + infill hook + w x distance to the nearest upper-layer rib anchor (default w = 0.01: travel first, the rib as tie-break; w = 1 was 14.9 m of layer-change travel on figure plate 3, 0.01 gives 8.5 m). TOUCH_W = suspension contact reach in beads (default 12; cluster hops stay at 4) |

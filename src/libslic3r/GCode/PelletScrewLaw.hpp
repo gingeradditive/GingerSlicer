@@ -93,7 +93,7 @@ struct Knobs {
     double ke_wall_0 = 1.062, ke_wall_1 = -0.231;
     bool   ke_wall_set = false;
     // Flow range of the ke_wall fit (optional, 0 = off: the curve is extrapolated as before). When set, Q is held at the
-    // bound outside it (2026-11-12, Davide: the extrapolation to the stool legs' ~40 mm3/s raised k_e, i.e. MORE coasting at
+    // bound outside it (the extrapolation to the stool legs' ~40 mm3/s raised k_e, i.e. MORE coasting at
     // LOWER flow, against the physics; no low-flow data exist, so the curve stops at the edge of the measured range).
     double ke_wall_q_min = 0., ke_wall_q_max = 0.;
     // Material-state scales (filament settings "Restart" / "Coasting"), applied after the clamp: k_r x restart_scale,

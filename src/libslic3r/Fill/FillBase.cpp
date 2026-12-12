@@ -1882,7 +1882,7 @@ static thread_local double s_sp_debug_z = -1.;
 
 void single_path_debug_set_z(double z) { s_sp_debug_z = z; }
 
-// Ginger (2026-09-04, Davide "direzioni strane"): la saldatura fra anelli sceglie il punto di
+// Ginger ("direzioni strane"): la saldatura fra anelli sceglie il punto di
 // contatto piu' vicino, che cambia da un layer all'altro con la geometria; i due raccordi della
 // saldatura (una Z di 3-4 mm) serpeggiavano lungo il muro. Il chiamante puo' indicare i punti in
 // cui il layer sotto aveva le sue inversioni (i tappi): fra i candidati validi si provano prima
@@ -1894,7 +1894,7 @@ void single_path_splice_set_preferred(const Points *pts, double radius)
     s_splice_prefer   = pts;
     s_splice_prefer_r = radius;
 }
-// Ginger (2026-09-04, Davide "risolviamo questo problema"): posizione DETERMINISTICA dei raccordi.
+// Ginger ("risolviamo questo problema"): posizione DETERMINISTICA dei raccordi.
 // Una coppia di rotaie (anello esterno + anello-foro) sta a un cordone di distanza lungo tutta la
 // coppia, quindi "massima vicinanza" e' ambigua e il raccordo cadeva in un punto arbitrario per
 // layer. Regola: fra i candidati entro mezzo cordone dal piu' vicino, si prova prima quello piu'
@@ -1986,7 +1986,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
         return Point((a.cast<double>() + ab * t).cast<coord_t>());
     };
 
-    // Physical link rule (Davide): a link may be ANY length, but (a) it must stay inside the
+    // Physical link rule: a link may be ANY length, but (a) it must stay inside the
     // island - it is a real extruded bead - and (b) it must not RETRACE an already extruded
     // line: nearly parallel (<25deg) closer than 0.8 stagger over more than 1.5 stagger
     // accumulated, the same coincidence the gap_blocked rule measures (stagger is the line
@@ -2042,7 +2042,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
             if (coinc > guard_free)
                 return false;
         }
-        // Ginger (2026-09-06, figure plate 3 di Davide, riga 613617): oltre la scala anchor un
+        // Ginger (figure plate 3, riga 613617): oltre la scala anchor un
         // raccordo deve CORRERE LUNGO IL BORDO (ogni campione entro 2 stagger dal contorno), la
         // stessa regola dei ponti del connettore (bridge_hugs_boundary). Sul lightning l'isola e'
         // tutto l'interno del pezzo, vuoto: il solo contenimento lasciava passare la saldatura
@@ -2170,7 +2170,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
     };
     // Build the two rails for one attach: out = junction -> entry along the island contour,
     // ret = exit -> junction along the inner (shrunk) contour. Empty on failure.
-    // Ginger GORGE ATTACH (2026-08-27, pattern di Davide dalla wall fusion lightning): un
+    // Ginger GORGE ATTACH (pattern della wall fusion lightning): un
     // pezzo chiuso raggiungibile solo da un cul-de-sac va visitato ENTRANDO E USCENDO con due
     // FIANCHI PARALLELI a interasse esattamente 1 stagger - mai una V convergente (la vecchia
     // "spina": i due link condividevano la junction e si ricalcavano per meta' lunghezza), mai
@@ -2408,7 +2408,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
     };
 
     const double max_link2 = max_link_distance * max_link_distance;
-    // Ginger (2026-09-04, Davide): la fusione di due anelli viene COSTRUITA gia' durante la scelta
+    // Ginger: la fusione di due anelli viene COSTRUITA gia' durante la scelta
     // del candidato e scartata se il percorso fuso si taglia da solo vicino al raccordo (misurato:
     // con il raccordo in posizione fissa il taglio a X compariva in 211 layer su 277 allo spigolo
     // della gamba; a spostarlo di qualche mm non incrocia). Il candidato successivo prende il posto.
@@ -2446,7 +2446,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
                 }
             return false;
         };
-        // Ginger (2026-10-03, Davide: "in alcune connessioni si intreccia creando una zona di
+        // Ginger ("in alcune connessioni si intreccia creando una zona di
         // sovraestrusione"). Interasse minimo fra i due ponti, campionato su entrambi: con cordoni piu'
         // larghi del passo due ponti piu' vicini di cosi' si stampano uno sopra l'altro. Il test di
         // incrocio guarda solo le LINEE CENTRALI, e due ponti lunghi quasi paralleli in versi opposti a
@@ -2628,7 +2628,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
         auto it = samples_cache.find(ring_id[k]);
         if (it != samples_cache.end())
             return it->second;
-        // Ginger (2026-09-05, Davide): i candidati non sono solo i VERTICI dell'anello ma anche
+        // Ginger: i candidati non sono solo i VERTICI dell'anello ma anche
         // punti campionati ogni due cordoni lungo i lati lunghi. I vertici di un anello di grid
         // stanno tutti sugli spigoli (innesti delle corde, cappucci): con le righe dritte il
         // raccordo poteva cadere SOLO su uno spigolo, a nodo (misurato: stool, 277 layer su 277
@@ -2658,7 +2658,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
         // "spigolo" = svolta di oltre 30 gradi accumulata su una finestra di due cordoni
         // (la punta della gamba e' un semicerchio di piccoli segmenti: nessun vertice
         // supera i 30 gradi, ma in 6 mm gira di 70 - e li' il raccordo tagliava le rotaie).
-        // Ginger (2026-09-05, Davide): il riferimento e' il tratto che ENTRA nel vertice.
+        // Ginger: il riferimento e' il tratto che ENTRA nel vertice.
         // Con il tratto in uscita, su un lato lungo (76 mm) la finestra restava dentro
         // lo stesso lato e la svolta di 122 gradi all'innesto delle corde non veniva
         // mai vista: il raccordo finiva proprio li', a nodo, su 277 layer su 277.
@@ -2861,7 +2861,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
             static const bool sp_hyst = ::getenv("GINGER_SP_HYST") != nullptr;
             if (! rcands.empty()) {
                 SPTimer sp_timer_order(SPProfile::phSpliceOrder);
-                // Ginger (2026-09-05, Davide): la banda parte dalla distanza NOMINALE fra rotaie
+                // Ginger: la banda parte dalla distanza NOMINALE fra rotaie
                 // gemelle (un cordone), non dal minimo assoluto. Dove due coppie si innestano ad
                 // angolo (stool: spigolo della gamba, corda a 135 gradi su corda a 77) le rotaie
                 // convergono a cuneo e la distanza scende sotto il cordone: il minimo assoluto
@@ -3012,7 +3012,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
                 // il piu' lungo 221 mm, che scompaiono (0.04 m) disattivando la saldatura.
                 // Qui il link dritto porta lo stesso tetto dell'attach: piu' lungo di cosi' non e'
                 // un raccordo, e' un ponte - e i ponti si fanno sul cordolo, non in mezzo al vuoto.
-                // barrier_only (2026-09-06, tasche lightning, figure plate 3 di Davide): l'isola serve
+                // barrier_only (tasche lightning, figure plate 3): l'isola serve
                 // solo da barriera (contenimento in link_valid: niente raccordi attraverso una
                 // parete), senza il tetto 3 stagger sul merge ne' il pattern gorge sull'attach.
                 // Misurato: isola piena 1092 unita / 21.4 m di travel, barriera 884 / 19.0 m,
@@ -3035,7 +3035,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
                                      c.proj.x() * SCALING_FACTOR, c.proj.y() * SCALING_FACTOR, pb.x() * SCALING_FACTOR, pb.y() * SCALING_FACTOR);
                     break;
                 }
-                // Ginger (2026-10-10, sedile, Davide): si veta il vicinato solo quando e' il RACCORDO a essere invalido
+                // Ginger (sedile): si veta il vicinato solo quando e' il RACCORDO a essere invalido
                 // (fuori dall'isola, sopra un cordone: la zona e' sbagliata, i vicini lo sono anche loro - l'intaglio del
                 // commento sopra). Un build_merge fallito (ponti incrociati, autointersezione, ponte fuori isola) dipende
                 // dalla posizione esatta e dal verso: un candidato a 2 mm puo' riuscire. Su un anello piccolo il disco di
@@ -3315,7 +3315,7 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
                         seg_occ[k] = coinc > std::min(guard_free, 0.5 * len) ? 1 : 0;
                     }
                 }
-                // BARE ARC ONLY (2026-08-26, verdetto di Davide sul layer 235): la rotaia
+                // BARE ARC ONLY (verificato sul layer 235): la rotaia
                 // interna e' fusa solo di lato e ha ARIA sotto - e siccome archi e occupazione
                 // cambiano da layer a layer non si impila mai: ogni layer e' un cordone a sbalzo.
                 // La chiusura e' legale SOLO dove giace sul fill boundary nudo: li' sta dove
@@ -3407,7 +3407,7 @@ static inline void single_path_append_arc(Points &dst, const Points &contour, si
 // passata del gemello non tocca i vertici A/B (gia' coperti dalla passata del chord): via la
 // rientranza a V e il nodo a 4 rami in un punto. Gli span sono (idx_ta, idx_tb) in pl.points;
 // si rifila dal fondo per tenere validi gli indici.
-// Ginger RIENTRANZE (2026-08-30, Davide): un vertice dove il percorso esce e rientra con DUE
+// Ginger RIENTRANZE: un vertice dove il percorso esce e rientra con DUE
 // tratti piu' corti del cordone e una svolta netta e' un dentino - il movimento sta tutto dentro
 // l'impronta di un bead, quindi non produce geometria: produce accumulo, e su pellet (tau
 // 0.15-0.5 s) l'ERS non fa in tempo a seguirlo. Misurati 499 tratti sotto i 3.2 mm attorno ai
@@ -3415,7 +3415,7 @@ static inline void single_path_append_arc(Points &dst, const Points &contour, si
 // ma SOLO se la scorciatoia non taglia il percorso li' attorno (altrimenti si sposta il problema
 // da un accumulo a un incrocio). Il giro in punta della forcina e' lungo esattamente un cordone,
 // quindi la soglia stretta lo lascia stare.
-// Ginger RIPASSI (2026-08-30, Davide): un tratto CORTO che cade sull'interasse di un cordone
+// Ginger RIPASSI: un tratto CORTO che cade sull'interasse di un cordone
 // gia' posato e' materiale doppio nello stesso posto. Misurato al layer 1 dello stool: il percorso
 // scende lungo una diagonale (49.5 mm) e piu' avanti ci RISALE sopra con 10 passi da 1 mm, a
 // 0.04-0.51 mm dall'asse - 9.7 mm di cordone raddoppiato. Sono i punti fitti del contorno curvo,
@@ -3511,7 +3511,7 @@ static void offset_retracing_shorts(Polyline &pl, double line_w, const Polygons 
         if (! found || away.norm() <= SCALED_EPSILON)
             continue;
         const Vec2d push = away.normalized() * (line_w - best);
-        // Ginger (2026-09-03, Davide): un capo condiviso con un tratto LUNGO (una corda del
+        // Ginger: un capo condiviso con un tratto LUNGO (una corda del
         // reticolo) non si tocca. Spostarlo di un cordone ruotava l'intera corda: sullo sgabolo
         // a ml=1 la diagonale da 237 mm usciva dalla linea del grid di 1.7-2.7 mm in 76 layer
         // su 277 (capo trascinato dal tratto corto d'arco accanto al vertice), e vista dall'alto
@@ -3547,7 +3547,7 @@ static void offset_retracing_shorts(Polyline &pl, double line_w, const Polygons 
                 bad = crosses_boundary(moved[i], moved[i + 1]) ||
                       (cnt[i] > 0     && crosses_boundary(pl.points[i], moved[i])) ||
                       (cnt[i + 1] > 0 && crosses_boundary(pl.points[i + 1], moved[i + 1]));
-                // Ginger (2026-09-06, figure plate 3 di Davide, riga 537050): un tratto che giace SUL
+                // Ginger (figure plate 3, riga 537050): un tratto che giace SUL
                 // contorno (la lining lungo il muro) parte da un lato collineare col bordo e il test
                 // di incrocio a disuguaglianze strette non vede l'uscita: il tratto finiva a 0.18 mm
                 // dall'asse della parete (2.2 m di sparse sopra il muro, 107 attraversamenti).
@@ -3680,7 +3680,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                                        // medio della bocca, cosi' il chiamante puo' INTRECCIARE due frammenti di
                                        // componenti diverse al loro incrocio e ritentare.
                                        std::vector<int> *comp_out = nullptr, Point *mouth_mid_out = nullptr, bool *mouth_valid_out = nullptr,
-                                       // Ginger twin (2026-08-28, disegno di Davide): se il solver trova che
+                                       // Ginger twin: se il solver trova che
                                        // RADDOPPIARE un chord (fianco gemello a 1w) rende l'anello un solo
                                        // componente con 2 soli difetti, riporta l'indice del frammento: il
                                        // chiamante inietta il gemello e ritenta - un solo segmento raddoppiato
@@ -3695,7 +3695,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                                        // adiacenti centrate sulla linea del reticolo. Senza, il gemello
                                        // restava uno split e il centerline usciva in due pezzi che la
                                        // saldatura ricuciva con raccordi a Z lungo il muro, in un punto
-                                       // diverso a ogni layer ("direzioni strane", Davide).
+                                       // diverso a ogni layer ("direzioni strane").
                                        int hairpin_mult = 1)
 {
     sp_profile_count(&SPProfile::islands);
@@ -3738,7 +3738,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
     // contenimento di tratti che corrono SUL contorno (le rotaie fuse): li' island_region() e'
     // collineare col segmento e Clipper torna lunghezza zero. La dilatazione stringe i fori della
     // stessa misura, quindi non apre la strada ai ponti sopra i vuoti.
-    // Ginger (2026-08-30, Davide): la regione EROSA di un cordone pieno. Il cordone di infill che
+    // Ginger: la regione EROSA di un cordone pieno. Il cordone di infill che
     // fodera il muro corre sul contorno, quindi restare dentro questa regione significa tenere
     // l'asse della rotaia a un interasse pieno dal suo: i due fianchi si toccano e si fondono
     // invece di sovrapporsi. Misurato prima: l'asse del giro stava a 0.54mm da quello del cordone
@@ -4097,7 +4097,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                     const size_t v = cv[pos];
                     return graph.boundary[cps[v].contour_idx][cps[v].point_idx];
                 };
-                // Ginger (2026-09-01, Davide): ISTERESI. Per ogni arco, quanta della sua lunghezza
+                // Ginger: ISTERESI. Per ogni arco, quanta della sua lunghezza
                 // ricalca la copertura del layer sotto (entro un cordone). A pari costo vince la
                 // selezione che ne ricalca di piu': cosi' il cordolo resta sullo stesso muro invece
                 // di saltare, e il layer sopra trova sempre materiale sotto.
@@ -4126,7 +4126,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                         }
                     }
                 }
-                // Ginger (2026-09-04, Davide "direzioni strane"): i TAPPI del layer sotto. Con ml pari
+                // Ginger ("direzioni strane"): i TAPPI del layer sotto. Con ml pari
                 // l'anello viene aperto alla bocca e le due estremita' diventano due inversioni a U
                 // corte; se la bocca cambia posto a ogni layer i tappi serpeggiano lungo il muro e a
                 // volte si tagliano a X. Qui si cercano le inversioni corte del layer sotto (tratti
@@ -4183,14 +4183,14 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                                 sel_len    += gap_length(0, cv[k], cv[(k + 1) % m]);
                             }
                     // Ginger (2026-09-05): ARIA della selezione = muro percorso che NON ricalca il layer
-                    // sotto. E' la metrica di Davide (overlap.py) portata dentro la scelta: il ricalco
+                    // sotto. E' la metrica di ricalco del layer sotto portata dentro la scelta: il ricalco
                     // da solo premia chi cammina di piu' (un soprainsieme ricalca tutto e aggiunge
                     // archi nuovi sul vuoto: layer 13->14, +1.2 m in aria con ricalco massimo).
                     const double air_len = gap_prev.empty() ? 0. : sel_len - prev_score;
                     const bool tie_better = lining_tiebreak ? cov > best.coverage :
                                             sp_tie > 0 ? cov > best.coverage :
                                             sp_tie < 0 ? cov < best.coverage : false;
-                    // Ginger (2026-09-05, Davide): ORDINE dei criteri selezionabile per le prove
+                    // Ginger: ORDINE dei criteri selezionabile per le prove
                     // (GINGER_SP_RANK). Misurato sullo sgabello 20% ml=2 senza pareti: la fase del
                     // cordolo (900 mm di muro contro 1630) si ribaltava 33 volte su 277 layer, 1-2.3 m
                     // in aria a volta, perche' l'isteresi arbitra solo fra selezioni a PARI costo e
@@ -4279,13 +4279,13 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                                      rank[i].first * SCALING_FACTOR, rank[i].second * SCALING_FACTOR);
                     std::fprintf(stderr, "\n");
                 }
-                // Ginger TWIN (2026-08-28, IL disegno di Davide): prova a RADDOPPIARE un chord.
+                // Ginger TWIN: prova a RADDOPPIARE un chord.
                 // Il gemello a 1 width aggiunge +1 grado ai due capi del chord: con 2 flip li'
                 // e 2 flip liberi altrove, l'anello puo' chiudersi in UN componente con 2 soli
                 // difetti (la bocca stabile che l'alternanza assorbe). Costo: un solo segmento
                 // raddoppiato (fianco fuso legale), niente ponti ne' triangoli. Verificato sul
                 // ring dello stool: l'unico twin vincente e' esattamente il chord indicato da
-                // Davide (42mm), bocca alla gola. MAI sotto wall lining (lightning intatto).
+                // (42mm), bocca alla gola. MAI sotto wall lining (lightning intatto).
                 if (best.comps > 1 && m <= 48 && ! lining_tiebreak && twin_frag_out != nullptr) {
                     SPTimer sp_timer_t_(SPProfile::phExactSolve);
                     std::vector<char> selt(m);
@@ -4349,7 +4349,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                                          tw_frag, tw_len * SCALING_FACTOR, tw_mouth * SCALING_FACTOR);
                     }
                 }
-                // Ginger 4-FLIP (2026-08-27, dagli schizzi di Davide + simulatore esatto): con
+                // Ginger 4-FLIP (da schizzi + simulatore esatto): con
                 // due soli flip un desiderio locale (i capi del trail alla punta) ribalta la fase
                 // su mezzo anello e frantuma il resto (misurato: comps 5-6), quindi il minimo
                 // resta comps=2 e la cella avanzata va pagata in attach o travel. Con QUATTRO
@@ -4421,7 +4421,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                             cand4.push_back({ blocked_used, prev4, d_small, d_large, cov4, { f[0], f[1], f[2], f[3] }, phase != 0, mouth_d });
                         }
                     // Post-filtro (2026-08-27): il salto piccolo va ESTRUSO come diagonale Z
-                    // (schizzo di Davide), quindi la corda fra i suoi due difetti deve stare
+                    // (vedi schizzo), quindi la corda fra i suoi due difetti deve stare
                     // DENTRO l'isola - la coppia geometricamente migliore puo' correre lungo un
                     // bordo concavo e uscirne (misurato alla punta: entrambe sul lato destro).
                     // Si ordina per (blocked, bocca piccola, bocca grande) e si prende il primo
@@ -4438,7 +4438,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                                 return a.prev > b.prev;
                             if (a.blocked != b.blocked)
                                 return a.blocked < b.blocked;
-                            // Ginger (2026-09-04, Davide): prima di tutto il cordone NUOVO nel vuoto,
+                            // Ginger: prima di tutto il cordone NUOVO nel vuoto,
                             // cioe' muro percorso che il layer sotto non aveva (cov - prev). Con il solo
                             // ricalco davanti, sullo sgabolo solo-infill un quad con 12 mm di ricalco in
                             // piu' comprava 185 mm di forcina in aria in punta alla gamba (layer 10 e 19).
@@ -4499,7 +4499,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                         int    ok_twin = 0, ok_bridge = 0;
                         double alt_prev_twin = -1., alt_prev_bridge = -1.;
                         size_t alt_ci_twin = 0, alt_ci_bridge = 0;
-                        // PASSATA TWIN (il disegno di Davide): un quad la cui coppia piccola
+                        // PASSATA TWIN: un quad la cui coppia piccola
                         // sono i DUE CAPI di un chord si chiude RADDOPPIANDO quel chord (dogleg
                         // gemello a 1w in emissione) - un solo segmento raddoppiato, zero
                         // travel, zero diagonali. Se esiste, vince su tutto.
@@ -4921,7 +4921,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                         continue;
                     // Free runs hug the wall with clean (non-overlapped) bead; a quarter contour is
                     // the conservative default, the user's anchor length raises it (unlimited for
-                    // Davide: the wall-hug connection IS the desired behaviour, material is not a
+                    // The wall-hug connection IS the desired behaviour, material is not a
                     // concern on these prints).
                     const double max_run = std::max(0.25 * graph.boundary_params[c].back(), anchor_max);
                     std::vector<size_t> defects;
@@ -5052,7 +5052,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
             SPTimer sp_timer_(SPProfile::phLastResort);
             for (;;) {
                 // Overlap budget for the forced blocked stretches: at least 25 line widths, and
-                // beyond that whatever the user's infill-anchor length allows (Davide runs it
+                // beyond that whatever the user's infill-anchor length allows (it may be
                 // unlimited: closing the trail into a loop outranks material use on pellet).
                 const double max_blocked_take = std::max(25. * line_w, anchor_max);
                 bool applied = false;
@@ -5229,7 +5229,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
         // segment so the trail is emitted as a closed loop (seam freely placeable at export). A few
         // line spacings covers ends facing each other across a hole / rib corridor, which the defect
         // sliding above brings together but can never merge exactly (different contours).
-        // Ginger (2026-08-29, caso di Davide - lightning ml=2 all'80%): una bocca residua lascia
+        // Ginger (caso lightning ml=2 all'80%): una bocca residua lascia
         // il layer come path APERTO, e un path aperto si puo' entrare SOLO dai suoi due capi. Se
         // quei capi cadono lontano da dove arriva l'utensile, il cambio layer paga un travel
         // enorme: misurato sullo stool, bocca di 16.4mm -> 481mm di travel al layer 265, con i
@@ -5280,7 +5280,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
         auto bridge_valid = [&](const Point &a, const Point &b, bool same_contour) -> bool {
             if (! final_emission)
                 return false;
-            // Ginger (2026-08-27, schizzo di Davide): un ponte CORTO fra due difetti e' la
+            // Ginger: un ponte CORTO fra due difetti e' la
             // diagonale dello zigzag - trasversale ai chord (il no-retrace sotto lo garantisce),
             // dentro materia, scala anchor: e' il tratto che fonde i due trail del 4-flip in un
             // percorso unico (fino a ~20w: la Z della punta misura 34-62mm coi capi sul bordo). I ponti lunghi same-contour restano
@@ -5288,7 +5288,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
             const double jump_len = (b - a).cast<double>().norm();
             if (same_contour && jump_len > 22. * line_w && ! bridge_hugs_boundary(a, b))
                 return false;
-            // Ginger (2026-09-06, figure plate 3 di Davide): sulle isole lightning (wall_lining)
+            // Ginger (figure plate 3): sulle isole lightning (wall_lining)
             // l'isola e' l'interno vuoto del pezzo e il contenimento non dice niente sul sostegno:
             // oltre la scala anchor OGNI ponte, su qualunque contorno, deve correre lungo il bordo
             // (misurate corde da 39-76 mm a 7-68 mm dal muro, 58-95% senza materiale sotto).
@@ -5348,7 +5348,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
             while (! stack.empty()) {
                 std::pair<size_t, int> top = stack.back();
                 int e = -1;
-                // Ginger HAIRPIN (Davide, 2026-08-28): al capo del segmento raddoppiato,
+                // Ginger HAIRPIN: al capo del segmento raddoppiato,
                 // accoppia gemello <-> il SUO chord: il doppio segmento si chiude su se
                 // stesso a forcina (come la foglia della gorge) e la linea che prima veniva
                 // incrociata dal tuffo del gemello tira dritta - un incrocio in meno.
@@ -5406,7 +5406,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
             }
             Polylines pieces;
             Polyline  pl;
-            // Ginger FORCINA SIMMETRICA (2026-08-30, Davide): il raddoppio va CENTRATO sul
+            // Ginger FORCINA SIMMETRICA: il raddoppio va CENTRATO sul
             // segmento del reticolo, non appoggiato da un lato. Con l'offset a una larghezza
             // piena il ritorno finiva 1w di lato (misurato al layer 10: capo a 4.5mm dalla
             // partenza) e la prosecuzione doveva rientrare tagliando l'andata - la spina.
@@ -5430,7 +5430,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                 if (e.is_virtual) {
                     const double jump = (vertex_point(v_to) - vertex_point(v_from)).cast<double>().norm();
                     const bool same_contour = cps[v_from].contour_idx == cps[v_to].contour_idx;
-                    // Ginger TWIN DOGLEG (il disegno di Davide): il virtual fra i DUE CAPI dello
+                    // Ginger TWIN DOGLEG: il virtual fra i DUE CAPI dello
                     // stesso frammento si estrude come RADDOPPIO del frammento - stub da 1w,
                     // gemello parallelo a 1w, stub di rientro. Il ponte dritto qui sarebbe
                     // collineare col frammento (retrace): il gemello e' il fianco fuso legale.
@@ -5439,15 +5439,15 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                         // e rotaia di ritorno fino al vertice di partenza.
                         pl.points.emplace_back(sym_p3);
                         pl.points.emplace_back(sym_p4);
-                        // Ginger (2026-08-30, Davide): NON si torna sul vertice. Con entrambi i
+                        // Ginger: NON si torna sul vertice. Con entrambi i
                         // monconi ancorati allo stesso punto i due cordoni si coprivano quasi del
                         // tutto e l'angolo veniva tirato verso l'asse della coppia: la spina che
-                        // Davide vede alla giunzione. Lasciando il percorso su p4, la feature
+                        // si vede alla giunzione. Lasciando il percorso su p4, la feature
                         // successiva riparte dal contorno subito dopo il vertice: un solo moncone
                         // al capo invece di due che convergono.
                         // ...tranne quando l'uscita incrocerebbe davvero la rotaia d'andata:
                         // li' il giro dal vertice costa un raccordo in piu' ma niente incrocio.
-                        // Ginger (2026-08-30, Davide): la RIENTRANZA non deve restare. Qui si
+                        // Ginger: la RIENTRANZA non deve restare. Qui si
                         // passa dal vertice solo quando serve a non incrociare (la prosecuzione
                         // riparte dal lato d'ingresso); a valle trim_notches toglie il dentino
                         // ovunque la scorciatoia non tagli il percorso - cosi' si ottengono sia
@@ -5581,7 +5581,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
                                 // prosecuzione con il fianco (pulite 270 -> 51). Il cuneo non
                                 // incrocia; per non farne una SPINA il percorso non torna sul
                                 // vertice a fine forcina - vedi la chiusura piu' sotto.
-                                // Ginger (2026-08-30, Davide): il LATO della rotaia d'andata non
+                                // Ginger: il LATO della rotaia d'andata non
                                 // e' libero - deve essere quello da cui il percorso ARRIVA. Se si
                                 // entra dal lato sbagliato bisogna scavalcare l'altra rotaia, ed
                                 // e' li' che nasce l'incrocio (misurato: 82 layer su 277). Si
@@ -5720,7 +5720,7 @@ static void connect_infill_single_path(Polylines &&infill_ordered, const Boundar
         if (standalone[i] && infill_ordered[i].size() > 1)
             polylines_out.emplace_back(std::move(infill_ordered[i]));
 
-    // Close-range weld of the emitted pieces (splice, per Davide). A residual closed loop next to
+    // Close-range weld of the emitted pieces (splice). A residual closed loop next to
     // another piece costs two chainer hops per layer (enter at the free seam, hop back out); welding
     // it in costs two extruded links instead. Link budget 2.5 line widths: below that the doubled
     // stretch where the diverging links leave the shared junction stays within the coincidence the
@@ -5826,7 +5826,7 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
             return;
     }
 
-    // Deviate a fill-line stretch that grazes the boundary (Davide's green line): a stretch running
+    // Deviate a fill-line stretch that grazes the boundary (the green line of the sketch): a stretch running
     // nearly tangent to the contour inside the collision distance makes gap_blocked veto the whole
     // arc under it - on the H part the only arcs that could weld the leg cells into the serpentine
     // (a 157mm scanline tangent to each leg fillet for ~27mm). Re-route just that stretch to sit
@@ -5914,7 +5914,7 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
                 }
                 if (run_start >= 0. && len - end_guard - run_start > min_run)
                     runs.emplace_back(run_start, len - end_guard);
-                // Ginger (2026-09-05, Davide): un tratto radente che ARRIVA alla guardia di un capo
+                // Ginger: un tratto radente che ARRIVA alla guardia di un capo
                 // non e' una tangenza, e' la riga che sta finendo sul contorno con un angolo
                 // stretto (stool: riga a 45 gradi su parete a 57, 12 gradi di convergenza).
                 // Spostarlo faceva una gobba di 1.5 mm che poi rientrava sul capo intoccabile
@@ -6045,7 +6045,7 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
         // Cura-style single-path infill: dedicated Eulerian-trail connector, replaces the greedy
         // anchor-based machinery below entirely.
         //
-        // Ginger CROSSING-WEAVE (idea di Davide, 2026-08-27): quando le due fasi alternanti della
+        // Ginger CROSSING-WEAVE: quando le due fasi alternanti della
         // serpentina restano SCONNESSE (comps >= 2 -> bocca fissa, travel d'arrivo a ogni salto di
         // modo), la connettivita' che manca al bordo c'e' gia' IN MEZZO: i chord delle due famiglie
         // del grid si INCROCIANO. Un incrocio e' un vertice di grado 4 - pari - quindi aprire le
@@ -6123,7 +6123,7 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
             if (! found) {
                 // Niente incroci: le componenti vivono in regioni disgiunte e la strettoia fra
                 // loro e' rimasta VUOTA (a bassa densita' nessuna linea del reticolo cade nel
-                // collo). Seconda leva di Davide ("carta bianca sull'inizio del grid"): INIETTA
+                // collo). Seconda leva ("carta bianca sull'inizio del grid"): INIETTA
                 // il chord che il pattern ha mancato - una linea in direzione-famiglia, muro a
                 // muro, passante per la bocca. E' infill vero in una zona non campionata: corto,
                 // appoggiato alle due pareti, e da' al solver la connettivita' per chiudere.
@@ -6482,7 +6482,7 @@ void Fill::chain_or_connect_infill(Polylines &&infill_ordered, const ExPolygon &
                     // approach from the cut vertex to the wall is EXTRUDED (an anchor bead), which
                     // on pellet printers beats the travel it replaces (a lone tree pocket 20-30mm
                     // off the wall used to stay a separate island reached by a 160mm travel).
-                    // The radius honours the user's anchor setting AS IS - Davide sets it unlimited
+                    // The radius honours the user's anchor setting AS IS - it may be set unlimited
                     // and explicitly does not care about material use ("preferiamo estrudere"); an
                     // earlier 12-line-width sanity cap silently overrode it and made identical
                     // islands weld on some layers and travel on others.
@@ -6580,7 +6580,7 @@ void Fill::chain_or_connect_infill(Polylines &&infill_ordered, const ExPolygon &
                             // the wall never enters the boundary graph. EXTEND both cut ends with a
                             // straight approach bead to their nearest wall points, so they lie ON
                             // the contour and the connector can weld the tree into the walk - this
-                            // is the anchor Davide asks for ("lo sparse si ancora al wall"); a tree
+                            // is the anchor wanted ("lo sparse si ancora al wall"); a tree
                             // floating mid-band used to stay a separate island reached by a travel.
                             auto [da, ia, npa] = wall.distance_from_lines_extra<false>(p_a);
                             auto [db, ib, npb] = wall.distance_from_lines_extra<false>(p_b);

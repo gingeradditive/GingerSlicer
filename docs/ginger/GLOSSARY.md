@@ -92,7 +92,7 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   G1 / D2 at the restart). Enabled per filament: **Filament › Screw law**
   (`screw_law_enable`); `GINGER_SCREW_LAW=<json>` overrides the
   characterization for research/debug. Research, tests and the Python
-  reference: shared Drive `01_SVILUPPO/ginger-screw-dynamics`.
+  reference are outside the repository (study `ginger-screw-dynamics`).
 
 - **Run / stop** — A run is a sequence of extrusion moves; a **stop** is an XY
   travel ≥ `stop_travel_mm` (3 mm), a Z move without extrusion, a G4 or a
@@ -429,8 +429,8 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   top, bottom and internal solid (while the GUI greyed it out on the sparse pattern alone, so with a
   non-connectable sparse it kept acting on the surfaces with no way to turn it off). Per surface:
   concentric rings kept closed and fused, line patterns enterable from either end, patches under 2.5
-  widths dropped, closed paths emitted as loops. The internal solid follows Connect top surface (Davide;
-  with Internal solid as top surface it is a top anyway). Migration: both inherit `connect_infill`, so
+  widths dropped, closed paths emitted as loops. The internal solid follows Connect top surface
+  (with Internal solid as top surface it is a top anyway). Migration: both inherit `connect_infill`, so
   existing projects slice identically. Connect infill now means the SPARSE only.
 
 - **Even rings only** (`concentric_even_beads`, Strength › Top/bottom shells, 2026-10-09, default off; the only

@@ -72,7 +72,7 @@ struct FillParams
     // (stool: 366 layers of 527), and with nothing to connect the connector emits nothing. There
     // the ring is laid down on its own, along the same boundary the lining would have walked.
     bool        ring_always            { false };
-    // Ginger single-path (2026-09-01, Davide): ISTERESI FRA LAYER. La copertura del contorno e'
+    // Ginger single-path: ISTERESI FRA LAYER. La copertura del contorno e'
     // una delle due meta' complementari e il costo fra le due e' quasi pari: basta che il reticolo
     // perda una corda dall'altra parte del pezzo perche' la meta' piu' economica si ribalti, e il
     // cordolo salti da un muro all'altro dell'appendice - il layer sopra ci stampa sul vuoto.

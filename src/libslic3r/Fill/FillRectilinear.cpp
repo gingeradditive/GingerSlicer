@@ -3069,7 +3069,7 @@ static Points single_path_prev_jogs(const Polylines *prev, double w)
 }
 
 
-// Ginger (2026-09-03, Davide): un vertice INTERNO di una riga che sta entro mezzo cordone dal
+// Ginger: un vertice INTERNO di una riga che sta entro mezzo cordone dal
 // contorno ridotto e' gia' dentro il cordone della lining: fisicamente la riga tocca la lining
 // li'. Trattarlo come capo di riga (spezzare, capi proiettati sul contorno) rende il grafo di
 // bordo uguale a quello dei layer in cui il contorno taglia davvero la riga. Sullo sgabolo il
@@ -3079,7 +3079,7 @@ static Points single_path_prev_jogs(const Polylines *prev, double w)
 // dei 268 layer di regime esiste anche nei layer di bordo (ricalco 99%). Si spezza solo se
 // la riga corre obliqua al contorno (i due capi nuovi distano almeno mezzo cordone lungo il
 // contorno) e se entrambi i pezzi restano lunghi almeno `min_piece`.
-// Ginger (2026-09-05, Davide): registro degli spigoli spezzati dalla regola D nel layer sotto
+// Ginger: registro degli spigoli spezzati dalla regola D nel layer sotto
 // (frame del pattern, costante fra i layer). Con GINGER_SP_SPLIT_STICKY=1 la regola diventa un
 // trigger di Schmitt: si comincia a spezzare entro eps, si CONTINUA a spezzare lo stesso spigolo
 // finche' resta entro 2*eps. Misurato sullo sgabello 20% ml=2 senza pareti: il numero di split
@@ -3122,7 +3122,7 @@ static void split_rows_touching_contour(Polylines &rows, coord_t eps, coord_t mi
             const auto [d, idx, nearest] = dist.distance_from_lines_extra<false>(pl.points[k]);
             if (std::abs(d) >= double(eps) && ! (sticky && std::abs(d) < eps_out && split_below(pl.points[k])))
                 continue;
-            // Ginger (2026-09-04, Davide "direzioni strane"): i capi nuovi NON si proiettano di lato
+            // Ginger ("direzioni strane"): i capi nuovi NON si proiettano di lato
             // (produceva due raccordi obliqui, una Z che si spostava a ogni layer e faceva serpeggiare
             // la fodera): ogni pezzo prosegue DRITTO lungo il proprio ultimo tratto fino a bucare il
             // contorno, come fa la riga quando e' il contorno a tagliarla. Se il raggio non trova il
@@ -3276,7 +3276,7 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
         // Ginger (2026-08-28/29): inset = meta' della larghezza dell'anello allargato, cosi' il
         // fianco esterno cade esattamente sul bordo della superficie - dove sta l'ancora a ml=1.
         // Il valore precedente portava 0.15*spacing di margine in piu': toglierlo sposta il fianco
-        // di 0.44mm con bead da 3.2. (Il cordone d'aria che vedeva Davide NON era questo: era il
+        // di 0.44mm con bead da 3.2. (Il cordone d'aria osservato NON era questo: era il
         // crop intersection_pl finale che tagliava via il fianco adiacente al muro.)
         ExPolygons inners = offset_ex(surface->expolygon, -float(scale_(0.5 * params.multiline * this->spacing)));
         Polylines  connected;
@@ -3348,7 +3348,7 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
                 for (Polyline &pl : joined)
                     if (pl.size() > 3 && pl.points.front() == pl.points.back()) {
                         pl.points.pop_back();
-                        // Ginger (2026-09-04, Davide "direzioni strane"): l'apertura avveniva dove il
+                        // Ginger ("direzioni strane"): l'apertura avveniva dove il
                         // connettore aveva iniziato il giro, un punto diverso a ogni layer: i due
                         // tappi a U dell'anello allargato serpeggiavano lungo il muro (misurato:
                         // 623 spostamenti oltre un cordone fra layer consecutivi) e a volte si
@@ -3361,7 +3361,7 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
                                 (pl.points[i].x() == pl.points[imin].x() && pl.points[i].y() < pl.points[imin].y()))
                                 imin = i;
                         std::rotate(pl.points.begin(), pl.points.begin() + imin, pl.points.end());
-                        // Ginger (2026-09-05, Davide): il vuoto si TAGLIA dentro l'ultimo tratto, non
+                        // Ginger: il vuoto si TAGLIA dentro l'ultimo tratto, non
                         // scartando vertici: l'apertura al vertice toglieva l'intero lato di chiusura,
                         // e su un anello a vertici radi (quello staccato dall'intreccio dei nodi ha
                         // lati di 80 mm) spariva un braccio intero (misurato: 144 mm in aria sul
@@ -3425,7 +3425,7 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
     remove_overlapped(fill_lines, line_width);
 
     if (!fill_lines.empty()) {
-        // Ginger (2026-08-29, Davide): with connect-before-multiply the splice already returned one
+        // Ginger: with connect-before-multiply the splice already returned one
         // closed ring per island. Running the boundary connector on top of it would emit gap arcs
         // along the ISLAND CONTOUR - and at ml>=2 that contour lies a fraction of a bead from the
         // ring's own outer flank, so the arc retraces an already printed line (measured: 126mm of
@@ -3442,7 +3442,7 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
     return true;
 }
 
-// Ginger (2026-09-05, Davide): INTRECCIO dei nodi del grid a ml>1, a valle del connettore.
+// Ginger: INTRECCIO dei nodi del grid a ml>1, a valle del connettore.
 // Un nodo del reticolo trapezoidale sono due "piatti" paralleli lunghi d1 a distanza d1: il
 // percorso connesso ci passa due volte. Sui layer dispari si tagliano i due piatti e si
 // riallacciano i quattro bracci nell'altro modo (piatti girati di 90 gradi): il nodo del
@@ -3782,7 +3782,7 @@ bool FillRectilinear::fill_surface_trapezoidal(
         // Ginger (2026-08-28/29): inset = meta' della larghezza dell'anello allargato, cosi' il
         // fianco esterno cade esattamente sul bordo della superficie - dove sta l'ancora a ml=1.
         // Il valore precedente portava 0.15*spacing di margine in piu': toglierlo sposta il fianco
-        // di 0.44mm con bead da 3.2. (Il cordone d'aria che vedeva Davide NON era questo: era il
+        // di 0.44mm con bead da 3.2. (Il cordone d'aria osservato NON era questo: era il
         // crop intersection_pl finale che tagliava via il fianco adiacente al muro.)
         ExPolygons inners = offset_ex(expolygon, -float(scale_(0.5 * params.multiline * this->spacing)));
         Polylines  connected;
@@ -3856,7 +3856,7 @@ bool FillRectilinear::fill_surface_trapezoidal(
             single_path_debug_set_z(this->z);
             connect_infill(std::move(rows), inner, joined, this->spacing, row_params);
             ml_dump("centerline", joined);
-            // Ginger (2026-09-05, Davide): intreccio dei nodi sui layer dispari, A/B sotto
+            // Ginger: intreccio dei nodi sui layer dispari, A/B sotto
             // GINGER_GRID_INTERLOCK=1 (vedi grid_interlock_nodes). Solo grid: i triangoli hanno
             // gia' il loro traliccio in Z con la rotazione a tre fasi.
             {
@@ -3878,7 +3878,7 @@ bool FillRectilinear::fill_surface_trapezoidal(
                 for (Polyline &pl : joined)
                     if (pl.size() > 3 && pl.points.front() == pl.points.back()) {
                         pl.points.pop_back();
-                        // Ginger (2026-09-04, Davide "direzioni strane"): l'apertura avveniva dove il
+                        // Ginger ("direzioni strane"): l'apertura avveniva dove il
                         // connettore aveva iniziato il giro, un punto diverso a ogni layer: i due
                         // tappi a U dell'anello allargato serpeggiavano lungo il muro (misurato:
                         // 623 spostamenti oltre un cordone fra layer consecutivi) e a volte si
@@ -3891,7 +3891,7 @@ bool FillRectilinear::fill_surface_trapezoidal(
                                 (pl.points[i].x() == pl.points[imin].x() && pl.points[i].y() < pl.points[imin].y()))
                                 imin = i;
                         std::rotate(pl.points.begin(), pl.points.begin() + imin, pl.points.end());
-                        // Ginger (2026-09-05, Davide): il vuoto si TAGLIA dentro l'ultimo tratto, non
+                        // Ginger: il vuoto si TAGLIA dentro l'ultimo tratto, non
                         // scartando vertici: l'apertura al vertice toglieva l'intero lato di chiusura,
                         // e su un anello a vertici radi (quello staccato dall'intreccio dei nodi ha
                         // lati di 80 mm) spariva un braccio intero (misurato: 144 mm in aria sul
@@ -3959,7 +3959,7 @@ bool FillRectilinear::fill_surface_trapezoidal(
     // Connect infill lines using offset expolygon
     int infill_start_idx = polylines_out.size();
     if (!polylines.empty()) {
-        // Ginger (2026-08-29, Davide): see fill_surface_by_multilines - at ml>=2 the boundary
+        // Ginger: see fill_surface_by_multilines - at ml>=2 the boundary
         // connector's gap arcs would retrace the widened ring's own outer flank.
         if (params.connect_polygons && params.multiline > 1) {
             if (polylines.size() > 1)

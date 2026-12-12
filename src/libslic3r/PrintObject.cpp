@@ -303,7 +303,7 @@ void PrintObject::_transform_hole_to_polyholes()
 // 3) Generates perimeters, gap fills and fill regions (fill regions of type stInternal).
 static void determinism_probe(const PrintObject *po, const char *stage);
 
-// Ginger (2026-10-02, Davide): lo SPARSE si riprende le zone di solido interno che nessun riempimento puo'
+// Ginger: lo SPARSE si riprende le zone di solido interno che nessun riempimento puo'
 // stampare. Prima l'area veniva classificata solido, tolta allo sparse, e poi al riempimento il pattern non
 // ci metteva niente: un buco fra lo sparse e il muro, e lo sparse calcolato come se il solido ci fosse.
 // Casi tipici (Bar Stool): la striscia di ancoraggio larga un passo che bridge_over_infill crea sotto il bordo
@@ -946,7 +946,7 @@ static bool build_rib_buttress(Layer *rib_layer, const Point &link_a, const Poin
                     return true; // no room for a stub here: it melts back into the wall
             }
             const Point tip = foot + (dir * len_eff).cast<coord_t>();
-            // Ginger (2026-09-04, Davide): il gradino deve stare DENTRO la sezione del pezzo a
+            // Ginger: il gradino deve stare DENTRO la sezione del pezzo a
             // questo layer. Il rib in alto puo' collegare il muro a un anello che qui sotto non
             // esiste ancora (la figura si allarga salendo): senza questo vincolo la fondazione
             // cresceva fuori dal contorno, 37 mm di cordone nel vuoto per 58 layer sulla figura
@@ -1692,7 +1692,7 @@ void PrintObject::generate_wall_ribs()
                 params.max_drift       = std::min(coord_t(scale_(0.5 * width)), coord_t(scale_(layer->height)));
                 params.extra_obstacles = extra_obstacles.empty() ? nullptr : &extra_obstacles;
                 params.support         = &support;
-                // Ginger (2026-09-04, Davide): il link del rib deve stare dentro la sezione del
+                // Ginger: il link del rib deve stare dentro la sezione del
                 // pezzo (lslices): mai un cordone attraverso una concavita' o fra due lobi.
                 // Ginger (2026-09-08): il test costa una differenza Clipper contro l'intera sezione
                 // del layer (146 us) e il pianificatore ripropone gli stessi candidati a ogni giro di
@@ -1850,7 +1850,7 @@ void PrintObject::infill()
         const auto& adaptive_fill_octree = this->m_adaptive_fill_octrees.first;
         const auto& support_fill_octree = this->m_adaptive_fill_octrees.second;
 
-        // Ginger (2026-09-01, Davide): con connect_infill i layer si riempiono IN FILA.
+        // Ginger: con connect_infill i layer si riempiono IN FILA.
         // Il connettore sceglie una delle due meta' del contorno e, a pari costo, puo' ribaltarsi
         // da un layer all'altro: il cordolo salta da un muro all'altro di un'appendice e il layer
         // sopra ci stampa sul vuoto (misurato sullo stool: 2 transizioni, 0.59 m di plastica stesa
@@ -2039,7 +2039,7 @@ void PrintObject::estimate_curled_extrusions()
         // arricciati (ExtrusionProcessor::estimate_extrusion_quality, tutto dentro
         // if (slowdown_for_curled_edges)), e l'unico posto che scrive layer->curled_lines e'
         // questa stima. Se nessuna regione chiede quella frenata, stimarle e' lavoro buttato:
-        // 1.2 s sul piatto 3 di Davide, che ha slowdown_for_curled_perimeters = 0.
+        // 1.2 s sul piatto 3, che ha slowdown_for_curled_perimeters = 0.
         if ( std::any_of(this->print()->m_print_regions.begin(), this->print()->m_print_regions.end(),
                         [](const PrintRegion *region) { return region->config().enable_overhang_speed.getBool(); }) &&
              std::any_of(this->print()->m_print_regions.begin(), this->print()->m_print_regions.end(),
@@ -3536,7 +3536,7 @@ template<typename T> void debug_draw(std::string name, const T& a, const T& b, c
 }
 #endif
 
-// Ginger (2026-09-05, idea di Davide): un "layer solido" largo uno o due cordoni non e' un pavimento.
+// Ginger: un "layer solido" largo uno o due cordoni non e' un pavimento.
 //
 // `discover_horizontal_shells` proietta ogni top verso il basso per `top_shell_layers` layer. Su una
 // parete inclinata quella proiezione cade DI FIANCO al top del layer che la riceve, e la sua larghezza

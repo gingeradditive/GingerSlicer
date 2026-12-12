@@ -28,7 +28,7 @@ void single_path_splice_record_links(const Points &pts);
 // errore d'area trascurabile rispetto alle soglie (mezzo cordone quadro).
 static inline double concentric_arc_tolerance() { return scaled<double>(0.005); }
 
-// Ginger (2026-10-04/05, Davide: "ci sono un po' di buchi nei top", Bar Stool piatto 2): il centro di un top
+// Ginger ("ci sono un po' di buchi nei top", Bar Stool piatto 2): il centro di un top
 // concentrico. Arachne mette gli anelli finche' ci stanno; dentro l'ultimo resta un grumo (Bar Stool: 4-5 mm di
 // diametro, 13-23 mm2 per sgabello, con un cordone da 3.2) in cui non nasce nessuna linea centrale - la zona e'
 // tonda, non ha un asse mediano abbastanza lungo (removeSmallLines) ne' e' un cuneo stretto. Alzare
@@ -546,10 +546,10 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
         input_params.wall_transition_angle = 10;
         input_params.wall_transition_filter_deviation = 0.25 * min_nozzle_diameter;
         input_params.wall_distribution_count = 1;
-        // Ginger (2026-10-09, poppot, Davide: "dare piu' margine di spessore per fittare con anelli pari"):
+        // Ginger (poppot: "dare piu' margine di spessore per fittare con anelli pari"):
         // concentric_even_beads = con connect, numero di cordoni sempre PARI (EvenBeadingStrategy): anelli chiusi, nessun
         // cordone dispari aperto al centro; il candidato split non serve piu'.
-        // 2026-10-23 (test notturno, Davide: "in gui quante variabili devi settare?"): in GUI resta solo il toggle.
+        // In GUI resta solo il toggle.
         // Larghezza massima, forcina e banda non sono nel preset (valori fissi = i default); le chiavi restano per
         // l'override da riga di comando nelle prove, sempre riportate in una finestra sicura: fuori da questa la
         // strategia si rompeva in silenzio (max 0 = mezzo spento, max < 2 * minimo = 4 cordoni sotto il minimo nel
@@ -593,7 +593,7 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
             last_pos = thick_polylines_out.back().last_point();
         }
 
-        // Ginger (2026-10-07, Davide: "piuttosto del buco meglio stampare un cordone piu' stretto che riempie, senza
+        // Ginger ("piuttosto del buco meglio stampare un cordone piu' stretto che riempie, senza
         // spezzare il path"). Solo con connect e solo nelle toppe dove Arachne ha lasciato un pezzo APERTO: si rifa'
         // Arachne con la soglia di divisione del cordone di mezzo abbassata (il trucco di Cura, min_even_wall_line_width:
         // split = 2 * minimo / larghezza - 1, minimo 0.55 ugello). Il cordone di mezzo di un numero dispari si divide in
@@ -806,7 +806,7 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
     }
 }
 
-// Ginger (2026-10-09, sedile racing, Davide: "se una feature e' in una superficie chiusa quale meccanismo non assicura
+// Ginger (sedile racing: "se una feature e' in una superficie chiusa quale meccanismo non assicura
 // l'unione di tutto il path concentrico?"). Fill::fill_surface_arachne ritira la superficie di mezzo passo (l'area degli
 // assi dei cordoni, come per ogni pattern) e riempie ogni ExPolygon risultante da solo; _fill_surface_single la riallarga
 // per Arachne. Un collo piu' stretto di un passo sparisce in quell'apertura e la superficie arriva a pezzi - giusto per

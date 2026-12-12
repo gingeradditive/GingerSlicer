@@ -3629,7 +3629,7 @@ static std::vector<size_t> order_islands_tour(const std::vector<std::vector<Poin
         return order;
     // Peso > 1: a parita' di metri (l'isola che sparisce costa un salto in piu' comunque, dentro
     // il layer o al cambio) meglio pagarlo dentro il layer: "il cambio layer e' la cosa piu'
-    // delicata" (Davide). GINGER_SP_CHANGE_W, default 1.5.
+    // delicata". GINGER_SP_CHANGE_W, default 1.5.
     static const double change_w = SinglePathEnv::get().change_w;
     auto term = [&](const Point &p) -> double {
         if (next_pts == nullptr || next_pts->empty()) return 0.;
@@ -5058,7 +5058,7 @@ static bool s_single_path_hook_loop = false;
 struct SinglePathPlannedTour { Point start; std::vector<std::pair<const ExtrusionEntity *, bool>> stops; bool valid = false; double cost = 0.; };
 static SinglePathPlannedTour s_single_path_planned_tour;
 
-// Ginger (2026-09-11, Davide, il "buco dei muri"): unita' di riempimento che stampa la CAMMINATA
+// Ginger (il "buco dei muri"): unita' di riempimento che stampa la CAMMINATA
 // DEL MURO, sospendendosi al vertice piu' vicino, invece del router dopo. Con piu' muri il
 // riempimento si spezza in due aree lontane (misurato: 3 muri sullo stool, un salto di 163 mm per
 // layer, uno per layer, su 277 layer) mentre il muro passa accanto a tutte e due, a 3 mm. Il muro
@@ -5497,7 +5497,7 @@ static void for_each_infill_connection_candidate(const ExtrusionEntitiesPtr &inf
         visit(ee);
 }
 
-// Ginger (2026-08-28, prescrizione di Davide): la catena fra layer va chiusa IN AVANTI -
+// Ginger: la catena fra layer va chiusa IN AVANTI -
 // l'EXIT dell'infill di questo layer deve cadere dove il layer successivo vorra' la seam del
 // wall (cioe' vicino a un entry del suo infill, gia' calcolato). `next_pts` = candidati entry
 // del layer sopra; il costo di ogni (entry,exit) include la distanza exit -> piu' vicino.
@@ -5514,7 +5514,7 @@ static double dist_to_nearest(const Point &p, const Points &pts)
 
 static bool infill_connection_anchor(const ExtrusionEntitiesPtr &infills, const Point &from, const Point *to, Point &out, const Points *next_pts = nullptr)
 {
-    // Ginger (2026-08-28, prescrizione di Davide sul layer 1): con DUE path aperti nell'isola
+    // Ginger (layer 1): con DUE path aperti nell'isola
     // il verso del primo decide il travel verso il secondo - il costo deve includere il salto
     // exit->entry successivo, e la seam del muro va sullo start del verso scelto. Caso esatto
     // a 2 unita' aperte: enumerazione completa (2 versi x 2 ordini).
@@ -6009,7 +6009,7 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             // pezzi aperti da 7-11 mm) stavano PRIMA del walk nella collezione e partivano per prime:
             // il layer cominciava da loro (237 mm di travel) e il walk non era piu' "is_last", quindi
             // niente seam libera. In single path: prima gli anelli chiusi (il walk con i rib), poi i
-            // pezzi aperti, dal piu' vicino alla testa. TODO (Davide): sospendere il walk per stamparli
+            // pezzi aperti, dal piu' vicino alla testa. TODO: sospendere il walk per stamparli
             // quando ci passa vicino, come per l'infill.
             std::vector<const ExtrusionEntity*> emit_order;
             std::vector<const ExtrusionEntity*> open_pieces;
@@ -6187,7 +6187,7 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                             }
                         }
                     }
-                    // Ginger wall ribs: hide the SEAM inside a rib (Davide's "punto strategico").
+                    // Ginger wall ribs: hide the SEAM inside a rib ("punto strategico").
                     // The merged loop is entered and left mid-link, where the start/stop scar is
                     // swallowed between the rib's two touching beads instead of sitting on a
                     // visible wall - and since rib columns are vertical, the seam column hides
@@ -6244,7 +6244,7 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                                 seam = a;
                             }
                         }
-                        // Ginger (2026-09-06, Davide: "la priorita' e' travel zero; il seam dell'infill si
+                        // Ginger ("la priorita' e' travel zero; il seam dell'infill si
                         // puo' spostare per avvicinarlo al rib"). L'anello di sparse e' chiuso: entra ed
                         // esce alla seam del muro, quindi il layer FINISCE dove e' cominciato. Il costo di
                         // una seam candidata e' quindi: arrivo (|c - cur|) + aggancio infill + PARTENZA
@@ -6266,7 +6266,7 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                             else if (is_last && next_island_target != nullptr)
                                 cost += (*next_island_target - c).cast<double>().norm();
                             // GINGER_SP_SEAM_LOOKAHEAD=<peso> del termine di partenza verso il layer sopra.
-                            // Misurato (plate 3 di Davide): peso 1 (arrivo+partenza) cambio layer 14.9 m,
+                            // Misurato (plate 3): peso 1 (arrivo+partenza) cambio layer 14.9 m,
                             // peso 0.01 (prima l'arrivo, il layer sopra come spareggio) 8.5 m, 212 cambi
                             // su 301 sotto 10 mm; travel nello sparse identico. Default 0.01.
                             static const double look_w = SinglePathEnv::get().seam_lookahead;
@@ -6388,7 +6388,7 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                     spiral_surface_entry(region.infills, region.perimeters, m_config, this->last_pos(), seam))
                     seam_ptr = &seam;
                 s_single_path_hook_loop = hook_pin;
-                // Ginger (2026-09-07, figure plate 3 di Davide, layer 127/183: "aprire il wall se il wall
+                // Ginger (figure plate 3, layer 127/183: "aprire il wall se il wall
                 // da stampare in cordone singolo ... e' vicino"): uno sperone di wall a cordone singolo
                 // attaccato al loop (pezzo aperto con un capo a distanza ~0 dal loop) veniva stampato
                 // DOPO il walk, con 94 e 257 mm di travel per raggiungerlo. Ora il walk si sospende al
@@ -6644,7 +6644,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                     best = std::min(best, (pt - from).cast<double>().norm());
             return best;
         }
-        // Ginger (2026-09-06, figure plate 3 di Davide, layer 172): una collezione monotonica (top)
+        // Ginger (figure plate 3, layer 172): una collezione monotonica (top)
         // si puo' entrare anche dalla FINE, stampandone una copia rovesciata (ordine specchiato:
         // ancora monotonico, ogni linea al contrario). Con il solo primo punto, i top con l'inizio
         // dal lato lontano dalla parete non avevano contatto con l'anello e finivano in catena
@@ -6727,7 +6727,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             double      bd   = std::numeric_limits<double>::max();
             for (Unit &u : units)
                 if (! u.done) {
-                    // Ginger (2026-09-06, figure plate 3 di Davide, layer 172): un anello chiuso
+                    // Ginger (figure plate 3, layer 172): un anello chiuso
                     // LUNGO adiacente al punto di sospensione entrava nel cluster e veniva stampato
                     // intero (2308 mm) senza le sue sospensioni: i top lungo il suo percorso
                     // restavano per la fine del layer, in catena (239 + 85 + 89 mm di travel).
@@ -6765,7 +6765,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
         }
     };
 
-    // Ginger (2026-09-07, figure plate 3 di Davide, layer 1-2, "un travel di 317 mm ai primi layer e'
+    // Ginger (figure plate 3, layer 1-2: "un travel di 317 mm ai primi layer e'
     // la prima causa di layer shift"): l'ordine delle unita' non e' piu' il greedy "entrata piu'
     // vicina" ma un TOUR (greedy di partenza + or-opt / 2-opt con orientamento, costo = somma dei
     // salti + salto massimo). Il bottom del layer 2 e' un corpo da 22 m piu' bande diagonali da 1-6 m
@@ -6937,7 +6937,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
     // se il maggiore sospendibile piu' vicino e' piu' vicino di qualunque altra fermata del tour,
     // l'unita' gli viene ASSEGNATA e diventa un suo contatto anche oltre reach (costo 2 d contro
     // il viaggio della fermata).
-    // Ginger (2026-09-08, Davide: "le N cordoni non hanno senso su 1 m^2, serve una versione
+    // Ginger ("le N cordoni non hanno senso su 1 m^2, serve una versione
     // adattiva"): niente soglie. Ogni unita' corta e' o CONTATTO di un maggiore sospendibile (costo
     // = deviazione dal vertice piu' vicino e ritorno) o FERMATA del tour (costo = inserimento nel
     // tour dei maggiori): vince il costo minore, misurato in mm su questo layer. Il reach (12 w)
@@ -7293,7 +7293,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             // non e' un cambio layer, non conta.
             // I salti di cambio layer (d0 in arrivo, dnext in partenza) pesano GINGER_SP_CHANGE_W
             // (default 1.5) rispetto ai salti dentro il layer: "il cambio layer e' la cosa piu'
-            // delicata" (Davide).
+            // delicata".
             static const double change_w2 = SinglePathEnv::get().change_w;
             const double d0 = (first_layer_plan ? 0. : (sp - head).cast<double>().norm()) * change_w2;
             double dnext = 0.;
@@ -7394,7 +7394,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             return;
         }
         static const bool route_dbg = SinglePathEnv::get().route_dbg;
-        // Ginger (2026-09-07, figure plate 3 di Davide, layer 1-2: "un travel di 317 mm ai primi layer
+        // Ginger (figure plate 3, layer 1-2: "un travel di 317 mm ai primi layer
         // e' la prima causa di layer shift"): anche un PATH APERTO (la spazzata monotonica del
         // bottom/top, una sola polilinea da metri) si sospende come un anello: entrata dal capo piu'
         // vicino, ai vertici che sfiorano una toppa laterale la si stampa e si riprende dallo stesso
@@ -7411,7 +7411,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
         // Closed single-path loop or open path: look for suspension opportunities before committing to it.
         un.done = true;
         const ExtrusionPath &proto = open_path != nullptr ? *open_path : un.loop->paths.front();
-        // Ginger (2026-09-06, figure plate 3 di Davide, layer 95): a 4 cordoni un pezzetto di sparse
+        // Ginger (figure plate 3, layer 95): a 4 cordoni un pezzetto di sparse
         // a 10 mm dall'anello (accanto a un bridge) non veniva sospeso e restava per ultimo: 298 mm
         // per andarci, layer finito lontano dalla seam e cambio layer che paga il ritorno (67 cambi
         // >= 50 mm, 14 m). Una deviazione di 20 mm andata e ritorno costa un decimo. Sonda
@@ -8999,7 +8999,7 @@ bool GCode::needs_retraction(const Polyline &travel, ExtrusionRole role, LiftTyp
         return true;
     }
 
-    // Ginger (2026-10-11, Davide: "deve fare la retrazione se no cola in giro"): col pellet il supporto RETRAE come tutto il
+    // Ginger ("deve fare la retrazione se no cola in giro"): col pellet il supporto RETRAE come tutto il
     // resto (regola generale, retraction_minimum_travel). Upstream saltava la retrazione per i travel dentro un'isola di
     // support e dentro le aree base dei tree interni (col suo FIXME sull'oozing): tolto. Sul percorso rimandato di
     // Minimum travels non scattava comunque.

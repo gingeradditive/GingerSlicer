@@ -1000,7 +1000,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                         params.solid_infill_speed = region_config.internal_solid_infill_speed;
                 }
 
-                // Ginger (2026-09-05, idea di Davide): con un ugello sopra il millimetro il TOP e
+                // Ginger: con un ugello sopra il millimetro il TOP e
                 // l'INTERNAL SOLID sono lo stesso cordone. La distinzione viene dall'FDM da scrivania -
                 // esiste perche' un ugello da 0.4 puo' posare una pelle piu' fine e piu' lenta - e qui
                 // non la sfrutta nessuno, ma la si paga lo stesso: `extrusion_role` fa parte della
@@ -1027,7 +1027,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                         region_config.top_solid_infill_flow_ratio.value == 1. &&
                         object_config.top_surface_acceleration.value ==
                             object_config.internal_solid_infill_acceleration.get_abs_value(object_config.default_acceleration.value);
-                    // Ginger (2026-09-08, Davide: "un accoppiamento che il cliente finale non trovera'
+                    // Ginger ("un accoppiamento che il cliente finale non trovera'
                     // mai"): la promozione condizionata sopra scatta solo se il profilo ha, per caso, top e
                     // solido interno identici; con i default di Orca (top monotonic, solido rectilinear,
                     // velocita' diverse) non scatta mai e il continuous path paga il salto fra le due
@@ -1467,7 +1467,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         params.ring_always          = surface_fill.params.connect_polygons &&
                                       bool(region_config.continuous_path_infill_ring_always) &&
                                       surface_fill.params.extrusion_role == erInternalInfill;
-        // Ginger (2026-09-01, Davide): isteresi fra layer. Il connettore sceglie una delle due
+        // Ginger: isteresi fra layer. Il connettore sceglie una delle due
         // meta' complementari del contorno e a pari costo puo' ribaltarsi da un layer all'altro
         // (basta che il reticolo cambi una corda dall'altra parte del pezzo): il cordolo salta da
         // un muro all'altro dell'appendice e il layer sopra ci stampa sul vuoto. Qui gli passiamo
