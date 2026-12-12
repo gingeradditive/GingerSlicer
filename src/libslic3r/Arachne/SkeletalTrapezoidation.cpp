@@ -863,6 +863,28 @@ void SkeletalTrapezoidation::generateTransitionMids(ptr_vector_t<std::list<Trans
 
 void SkeletalTrapezoidation::filterTransitionMids()
 {
+    // Ginger (2026-10-23, poppot p1 top, even rings): a strategy may put two consecutive steps n -> n+1 -> n+2 on the
+    // same thickness (EvenBeadingStrategy: the odd count only lives inside the transition). The filter below matches
+    // transitions by lower_bead_count, so it dissolved only ONE step of the pair and left the region on the odd count
+    // n+1: an open middle bead (a stub, or a tail that opens the merged loop). Here such a pair is dissolved as a
+    // whole: a bump n+2 goes back to n, a dip n goes up to n+2, a central end takes the count of the other side.
+    // Strategies whose steps never coincide take the old path unchanged.
+    auto coincident = [this](int lower) { // steps lower -> lower+1 and lower+1 -> lower+2 share one mid
+        return lower >= 0 && beading_strategy.getTransitionThickness(lower) == beading_strategy.getTransitionThickness(lower + 1);
+    };
+    // the partner of a matched transition on another edge: the step just before (upper of a pair) or after (lower)
+    auto partner_of = [](const TransitionMidRef &ref, bool before) -> std::list<TransitionMiddle>::iterator {
+        auto &list = *ref.edge->data.getTransitions();
+        if (before) {
+            if (ref.transition_it == list.begin())
+                return list.end();
+            auto it = std::prev(ref.transition_it);
+            return it->lower_bead_count == ref.transition_it->lower_bead_count - 1 && it->pos == ref.transition_it->pos ? it : list.end();
+        }
+        auto it = std::next(ref.transition_it);
+        return it != list.end() && it->lower_bead_count == ref.transition_it->lower_bead_count + 1 && it->pos == ref.transition_it->pos ? it : list.end();
+    };
+
     for (edge_t& edge : graph.edges)
     {
         if (! edge.data.hasTransitions())
@@ -874,7 +896,7 @@ void SkeletalTrapezoidation::filterTransitionMids()
         // This is how stuff should be stored in transitions
         assert(transitions.front().lower_bead_count <= transitions.back().lower_bead_count);
         assert(edge.from->data.distance_to_boundary <= edge.to->data.distance_to_boundary);
-        
+
         const Point a = edge.from->p;
         const Point b = edge.to->p;
         Point ab = b - a;
@@ -882,22 +904,48 @@ void SkeletalTrapezoidation::filterTransitionMids()
 
         bool going_up = true;
         std::list<TransitionMidRef> to_be_dissolved_back = dissolveNearbyTransitions(&edge, transitions.back(), ab_size - transitions.back().pos, transition_filter_dist, going_up);
+        // the back is the upper step of a coincident pair whose lower step sits just before it on this edge
+        bool paired_back = false;
+        if (transitions.size() >= 2) {
+            const TransitionMiddle &upper = transitions.back();
+            const TransitionMiddle &lower = *std::prev(transitions.end(), 2);
+            paired_back = coincident(lower.lower_bead_count) && lower.lower_bead_count + 1 == upper.lower_bead_count && lower.pos == upper.pos;
+        }
+        std::vector<std::list<TransitionMiddle>::iterator> partners_back;
+        if (paired_back)
+            for (const TransitionMidRef &ref : to_be_dissolved_back) {
+                auto it = partner_of(ref, true);
+                if (it == ref.edge->data.getTransitions()->end()) {
+                    paired_back = false; // the other side is not a whole pair: old behaviour
+                    break;
+                }
+                partners_back.emplace_back(it);
+            }
         bool should_dissolve_back = !to_be_dissolved_back.empty();
-        for (TransitionMidRef& ref : to_be_dissolved_back)
         {
-            dissolveBeadCountRegion(&edge, transitions.back().lower_bead_count + 1, transitions.back().lower_bead_count);
-            ref.edge->data.getTransitions()->erase(ref.transition_it);
+            const coord_t upper_count = transitions.back().lower_bead_count + 1;
+            const coord_t to_count    = paired_back ? upper_count - 2 : upper_count - 1;
+            size_t        i           = 0;
+            for (TransitionMidRef& ref : to_be_dissolved_back)
+            {
+                dissolveBeadCountRegion(&edge, upper_count, to_count);
+                if (paired_back)
+                    ref.edge->data.getTransitions()->erase(partners_back[i++]);
+                ref.edge->data.getTransitions()->erase(ref.transition_it);
+            }
         }
 
         {
             coord_t trans_bead_count = transitions.back().lower_bead_count;
             coord_t upper_transition_half_length = (1.0 - beading_strategy.getTransitionAnchorPos(trans_bead_count)) * beading_strategy.getTransitioningLength(trans_bead_count);
-            should_dissolve_back |= filterEndOfCentralTransition(&edge, ab_size - transitions.back().pos, upper_transition_half_length, trans_bead_count);
+            should_dissolve_back |= filterEndOfCentralTransition(&edge, ab_size - transitions.back().pos, upper_transition_half_length, paired_back ? trans_bead_count - 1 : trans_bead_count);
         }
-        
+
         if (should_dissolve_back)
         {
             transitions.pop_back();
+            if (paired_back)
+                transitions.pop_back();
         }
         if (transitions.empty())
         { // FilterEndOfCentralTransition gives inconsistent new bead count when executing for the same transition in two directions.
@@ -906,22 +954,48 @@ void SkeletalTrapezoidation::filterTransitionMids()
 
         going_up = false;
         std::list<TransitionMidRef> to_be_dissolved_front = dissolveNearbyTransitions(edge.twin, transitions.front(), transitions.front().pos, transition_filter_dist, going_up);
+        // the front is the lower step of a coincident pair whose upper step sits just after it on this edge
+        bool paired_front = false;
+        if (transitions.size() >= 2) {
+            const TransitionMiddle &lower = transitions.front();
+            const TransitionMiddle &upper = *std::next(transitions.begin());
+            paired_front = coincident(lower.lower_bead_count) && lower.lower_bead_count + 1 == upper.lower_bead_count && lower.pos == upper.pos;
+        }
+        std::vector<std::list<TransitionMiddle>::iterator> partners_front;
+        if (paired_front)
+            for (const TransitionMidRef &ref : to_be_dissolved_front) {
+                auto it = partner_of(ref, false);
+                if (it == ref.edge->data.getTransitions()->end()) {
+                    paired_front = false;
+                    break;
+                }
+                partners_front.emplace_back(it);
+            }
         bool should_dissolve_front = !to_be_dissolved_front.empty();
-        for (TransitionMidRef& ref : to_be_dissolved_front)
         {
-            dissolveBeadCountRegion(edge.twin, transitions.front().lower_bead_count, transitions.front().lower_bead_count + 1);
-            ref.edge->data.getTransitions()->erase(ref.transition_it);
+            const coord_t lower_count = transitions.front().lower_bead_count;
+            const coord_t to_count    = paired_front ? lower_count + 2 : lower_count + 1;
+            size_t        i           = 0;
+            for (TransitionMidRef& ref : to_be_dissolved_front)
+            {
+                dissolveBeadCountRegion(edge.twin, lower_count, to_count);
+                if (paired_front)
+                    ref.edge->data.getTransitions()->erase(partners_front[i++]);
+                ref.edge->data.getTransitions()->erase(ref.transition_it);
+            }
         }
 
         {
             coord_t trans_bead_count = transitions.front().lower_bead_count;
             coord_t lower_transition_half_length = beading_strategy.getTransitionAnchorPos(trans_bead_count) * beading_strategy.getTransitioningLength(trans_bead_count);
-            should_dissolve_front |= filterEndOfCentralTransition(edge.twin, transitions.front().pos, lower_transition_half_length, trans_bead_count + 1);
+            should_dissolve_front |= filterEndOfCentralTransition(edge.twin, transitions.front().pos, lower_transition_half_length, paired_front ? trans_bead_count + 2 : trans_bead_count + 1);
         }
-        
+
         if (should_dissolve_front)
         {
             transitions.pop_front();
+            if (paired_front)
+                transitions.pop_front();
         }
         if (transitions.empty())
         { // FilterEndOfCentralTransition gives inconsistent new bead count when executing for the same transition in two directions.

@@ -4624,45 +4624,67 @@ LayerResult GCode::process_layer(
                     for (size_t k = 0; k < pts.size(); k += stride)
                         next_layer_island_pts.emplace_back(pts[k]);
                 }
-                const std::vector<size_t> island_order = order_islands_tour(island_cand, this->last_pos(), island_entry,
-                                                                            next_layer_island_pts.empty() ? nullptr : &next_layer_island_pts);
-                // Ginger: a quale isola agganciare il support (la piu' vicina fra quelle con infill; se
-                // nessuna ha infill, la piu' vicina in assoluto, via walk del wall).
+                // Ginger (2026-10-11, sedile, Davide: "il wall deve essere stampato tutto insieme"): senza un infill instradato
+                // il support veniva stampato dal walk del muro, sospeso a meta' giro sul vertice piu' vicino agli alberi; poi
+                // tutti gli alberi e il ritorno a quel vertice (sedile: 648 layer su 649, 143 m di ritorni, le due meta' del
+                // muro esterno a ~1 minuto l'una dall'altra). Ora ogni albero e' una TAPPA del giro delle isole: lo stampa il
+                // giro dove conviene, prima o dopo un'isola, e il muro resta intero.
+                // 2026-10-24 (test notturno, sedile col router acceso): anche con un infill instradato. Il router dell'isola
+                // piu' vicina prendeva TUTTI gli alberi del layer come unita' del suo giro: li visitava tutti e tornava
+                // dall'altra parte a finire l'infill (+187 m di travel sul sedile rispetto al router spento). Ora gli alberi
+                // sono sempre tappe del giro delle isole; l'aggancio al router e al walk del muro non si usa piu'.
+                const size_t        n_islands = islands.size();
+                std::vector<size_t> support_stop; // tappa extra -> indice in m_sp_support_ents
                 if (m_sp_support_coll != nullptr && ! m_sp_support_ents.empty()) {
-                    Points sp;
-                    for (const ExtrusionEntity *se : m_sp_support_ents)
-                        se->collect_points(sp);
-                    const size_t sstride = sp.empty() ? 1 : std::max<size_t>(1, sp.size() / 256);
-                    double best_inf = std::numeric_limits<double>::max(), best_any = best_inf;
-                    int    bi = -1, ba = -1;
-                    for (size_t i = 0; i < islands.size(); ++ i) {
-                        if (! island_real[i]) continue;
-                        // "Con infill" = con un infill INSTRADATO: il support entra come unita' solo nel
-                        // router (route_infill); il concatenamento normale non lo vede e resterebbe a fine
-                        // layer. Senza router lo stampa il walk del muro, come per le isole senza infill.
-                        bool inf = false;
-                        for (const ObjectByExtruder::Island::Region &reg : islands[i].by_region) {
-                            if (! print.get_print_region(&reg - &islands[i].by_region.front()).config().route_infill)
-                                continue;
-                            for (const ExtrusionEntity *ie : reg.infills)
-                                if (ie->role() != erIroning) { inf = true; break; }
-                        }
-                        double d = std::numeric_limits<double>::max();
-                        for (const Point &a : island_cand[i])
-                            for (size_t k = 0; k < sp.size(); k += sstride)
-                                d = std::min(d, (a - sp[k]).cast<double>().norm());
-                        if (inf && d < best_inf) { best_inf = d; bi = int(i); }
-                        if (d < best_any) { best_any = d; ba = int(i); }
+                    for (size_t k = 0; k < m_sp_support_ents.size(); ++ k) {
+                        Points pts;
+                        m_sp_support_ents[k]->collect_points(pts);
+                        if (pts.empty())
+                            continue;
+                        const size_t stride = std::max<size_t>(1, pts.size() / 32);
+                        std::vector<Point> cand;
+                        for (size_t q = 0; q < pts.size(); q += stride)
+                            cand.emplace_back(pts[q]);
+                        island_cand.emplace_back(std::move(cand));
+                        island_real.emplace_back(1);
+                        support_stop.emplace_back(k);
                     }
-                    m_sp_support_island     = bi >= 0 ? bi : ba;
-                    m_sp_support_via_infill = bi >= 0;
-                    if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
-                        std::fprintf(stderr, "[SPSUP] z=%.1f support: %zu entita', isola %d via %s (distanza %.0f mm)\n",
-                                     m_layer ? m_layer->print_z : -1., m_sp_support_ents.size(), m_sp_support_island,
-                                     m_sp_support_via_infill ? "infill" : "wall", (bi >= 0 ? best_inf : best_any) * SCALING_FACTOR);
+                    m_sp_support_island     = -1; // nessuna isola lo aggancia, ne' al muro ne' al router
+                    m_sp_support_via_infill = false;
                 }
-
+                std::vector<size_t> island_order = order_islands_tour(island_cand, this->last_pos(), island_entry,
+                                                                      next_layer_island_pts.empty() ? nullptr : &next_layer_island_pts);
                 for (size_t island_seq = 0; island_seq < island_order.size(); ++ island_seq) {
+                    // Con tappe di support il giro si RIPIANIFICA dalla posizione vera della testa a ogni tappa: il giro
+                    // tratta un'isola come un punto (uscita = entrata), ma da un'isola grande si esce dall'altra parte, e un
+                    // albero messo "subito dopo" poteva stare a 500 mm (figure_production piatto 3 senza router: +39 m).
+                    // Solo nei layer con tappe di support: gli altri restano col giro di sempre.
+                    if (! support_stop.empty() && island_seq > 0 && island_order.size() - island_seq > 1) {
+                        const std::vector<size_t> rest(island_order.begin() + island_seq, island_order.end());
+                        std::vector<std::vector<Point>> sub;
+                        sub.reserve(rest.size());
+                        for (size_t r : rest)
+                            sub.emplace_back(island_cand[r]);
+                        std::vector<Point> sub_entry;
+                        const std::vector<size_t> sub_order = order_islands_tour(sub, this->last_pos(), sub_entry,
+                                                                                 next_layer_island_pts.empty() ? nullptr : &next_layer_island_pts);
+                        for (size_t j = 0; j < sub_order.size(); ++ j)
+                            island_order[island_seq + j] = rest[sub_order[j]];
+                        for (size_t j = 0; j < rest.size(); ++ j)
+                            island_entry[rest[j]] = sub_entry[j];
+                    }
+                    if (island_order[island_seq] >= n_islands) {
+                        // tappa di support (un albero): stampato qui, fra un'isola e l'altra
+                        const size_t k = support_stop[island_order[island_seq] - n_islands];
+                        if (! m_sp_support_done[k]) {
+                            m_sp_support_done[k] = 1;
+                            if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                                std::fprintf(stderr, "[SPSUP] z=%.1f support: albero %zu come tappa %zu del giro\n",
+                                             m_layer ? m_layer->print_z : -1., k, island_seq);
+                            gcode += this->extrude_support_entities(ExtrusionEntitiesPtr{ const_cast<ExtrusionEntity *>(m_sp_support_ents[k]) }, nullptr);
+                        }
+                        continue;
+                    }
                     ObjectByExtruder::Island &island = islands[island_order[island_seq]];
                     m_sp_support_attach = m_sp_support_coll != nullptr && int(island_order[island_seq]) == m_sp_support_island;
                     // Look-ahead target for seam orientation: the entry point of the NEXT REAL island
@@ -7333,6 +7355,41 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             return;
         }
         std::sort(contacts.begin(), contacts.end(), [](const Contact &l, const Contact &r) { return l.idx < r.idx; });
+        // Ginger (2026-10-09, knee + Bar Stool): nessun arco piu' corto di 1.5 cordoni fra due sospensioni. Un
+        // contatto accanto all'inizio dell'anello, alla sua fine o al contatto precedente lasciava un tratto di
+        // 0.2-2.5 mm stampato fra due travel (13 mozziconi sul knee, 3 sul Bar Stool piatto 2): lo stesso cordone,
+        // isolato solo dall'ordine. Il contatto troppo vicino si aggancia al punto di sospensione precedente (o
+        // all'inizio: l'unita' si stampa prima e l'anello parte intero); la coda corta dopo l'ultima sospensione
+        // si stampa prima di essa, e la sospensione passa alla fine dell'anello. Stessa geometria, altro ordine.
+        // "Corto" con lo stesso metro di Fill::drop_stray_fragments, l'INGOMBRO (lato massimo del riquadro sotto
+        // 1.5 cordoni), non la lunghezza: un arco a V da 3.6 mm in un riquadro di 1.9 x 2.3 e' un mozzicone uguale
+        // (verifica 2026-10-09: 11 archi cosi' sopravvivevano al metro della lunghezza).
+        {
+            const double min_arc = 1.5 * scale_(double(proto.width));
+            // min/max a mano: BoundingBox(p, p) nasce NON definito e il primo merge() scarta p (un arco di un solo
+            // segmento dritto misurava 0 e veniva agganciato anche lungo 15 mm - verifica 2026-10-09)
+            auto small_arc = [&poly, min_arc](size_t i_from, size_t i_to) {
+                Point lo = poly.points[i_from], hi = lo;
+                for (size_t i = i_from + 1; i <= i_to; ++ i) {
+                    lo = lo.cwiseMin(poly.points[i]);
+                    hi = hi.cwiseMax(poly.points[i]);
+                    if (double(std::max(hi.x() - lo.x(), hi.y() - lo.y())) >= min_arc)
+                        return false;
+                }
+                return true;
+            };
+            size_t anchor = 0;
+            for (Contact &c : contacts) {
+                if (small_arc(anchor, c.idx))
+                    c.idx = anchor;
+                else
+                    anchor = c.idx;
+            }
+            if (anchor != 0 && small_arc(anchor, poly.size() - 1))
+                for (Contact &c : contacts)
+                    if (c.idx == anchor)
+                        c.idx = poly.size() - 1;
+        }
         // Walk the loop as arcs, suspending at each contact; the final arc carries the seam gap.
         auto emit_arc = [&](size_t i_from, size_t i_to, bool clip_tail) {
             if (i_to <= i_from)
@@ -7353,7 +7410,7 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             if (c.unit->done)
                 continue; // consumed by an earlier cluster
             if (c.idx > seg_start)
-                emit_arc(seg_start, c.idx, false);
+                emit_arc(seg_start, c.idx, c.idx == poly.size() - 1); // all'ultimo vertice l'arco chiude l'anello: porta la cucitura
             seg_start = c.idx; // the loop resumes right where it was suspended
             emit_suspended(*c.unit, nearer_from_end(*c.unit), depth + 1);
             const Point anchor_pt = poly.points[c.idx];
@@ -8756,22 +8813,10 @@ bool GCode::needs_retraction(const Polyline &travel, ExtrusionRole role, LiftTyp
         return true;
     }
 
-    if (role == erSupportMaterial || role == erSupportTransition) {
-        const SupportLayer* support_layer = dynamic_cast<const SupportLayer*>(m_layer);
-        //FIXME support_layer->support_islands.contains should use some search structure!
-        if (support_layer != NULL)
-            // skip retraction if this is a travel move inside a support material island
-            //FIXME not retracting over a long path may cause oozing, which in turn may result in missing material
-            // at the end of the extrusion path!
-            for (const ExPolygon& support_island : support_layer->support_islands)
-                if (support_island.contains(travel))
-                    return false;
-        //reduce the retractions in lightning infills for tree support
-        if (support_layer != NULL && support_layer->support_type==stInnerTree)
-            for (auto &area : support_layer->base_areas)
-                if (area.contains(travel))
-                    return false;
-    }
+    // Ginger (2026-10-11, Davide: "deve fare la retrazione se no cola in giro"): col pellet il supporto RETRAE come tutto il
+    // resto (regola generale, retraction_minimum_travel). Upstream saltava la retrazione per i travel dentro un'isola di
+    // support e dentro le aree base dei tree interni (col suo FIXME sull'oozing): tolto. Sul percorso rimandato di
+    // Minimum travels non scattava comunque.
     //BBS: need retract when long moving to print perimeter to avoid dropping of material
     if (!is_perimeter(role) && m_config.reduce_infill_retraction && m_layer != nullptr &&
         m_config.sparse_infill_density.value > 0 && m_retract_when_crossing_perimeters.travel_inside_internal_regions(*m_layer, travel))

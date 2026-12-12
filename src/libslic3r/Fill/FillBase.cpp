@@ -1,6 +1,7 @@
 #include <mutex>
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/parallel_for.h>
+#include <oneapi/tbb/task_arena.h>
 #include <array>
 #include <stdio.h>
 #include <cstdlib>
@@ -1724,9 +1725,9 @@ inline void sp_profile_count(std::atomic<uint64_t> SPProfile::*counter, uint64_t
 
 // Splice a set of closed loops (e.g. the outline walls of a dilated infill band: one outer wall plus
 // the hole walls of the pockets it encloses) into a single closed loop. Loops are linked pairwise at
-// their closest approach with two short link segments crossing the empty space in between; the cuts in
-// the two loops are staggered by ~one extrusion width, so the links land in the cut gaps instead of
-// over already extruded material. Rings that remain (no other ring within reach) are attached to the
+// their closest approach with two short link segments crossing the empty space in between; each loop is
+// cut open for ~one extrusion width and the two gaps face each other (2026-10-03, build_merge), so the
+// links are the two parallel sides of the same gap and land in it instead of over extruded material. Rings that remain (no other ring within reach) are attached to the
 // closest open polyline as a detour; open polylines are otherwise left untouched.
 // z del layer corrente, solo per i print di debug (il fill lavora un layer per thread).
 static thread_local double s_sp_debug_z = -1.;
@@ -1758,17 +1759,43 @@ void single_path_splice_set_preferred(const Points *pts, double radius)
 // layer questi punti si leggono soltanto (li ha scritti il layer precedente, che e' gia' finito) e
 // si accodano quelli scelti, il cui ORDINE non conta - servono come insieme di punti da cui si
 // misura una distanza minima. Il lucchetto copre l'accodamento e lo scambio di fine layer.
+// Ginger (2026-10-08, sedile racing): lo scambio lo facevano i singoli riempitori (rettilineo, lightning) DENTRO
+// il riempimento parallelo: il top concentrico, che non lo chiamava, leggeva s_links_prev prima o dopo lo scambio
+// a seconda dei tempi (raccordi del layer sotto o di due layer sotto, ~1 slicing su 7 diverso) e lo leggeva
+// senza lucchetto mentre un altro thread lo svuotava. Ora lo scambio e' uno solo per layer, in Layer::make_fills
+// PRIMA del parallelo, e dentro il layer s_links_prev resta fermo. Con i layer riempiti in parallelo (nessuna
+// connessione dello sparse) un "layer sotto" non esiste ancora quando si riempie questo: l'isteresi e' spenta e
+// vale la regola senza layer sotto (lontano dagli spigoli), deterministica.
 static std::mutex s_links_mutex;
 static Points     s_links_prev, s_links_cur;
 static long       s_links_layer = -1;
+static bool       s_links_on    = false;
+// raccordi di una fusione di PROVA (candidati del top concentrico): si raccolgono a parte e si registra solo il
+// candidato tenuto (single_path_splice_record_links)
+static thread_local Points *s_links_capture = nullptr;
+void single_path_splice_start_object(bool hysteresis)
+{
+    std::lock_guard<std::mutex> lock(s_links_mutex);
+    s_links_prev.clear();
+    s_links_cur.clear();
+    s_links_layer = -1;
+    s_links_on    = hysteresis;
+}
 void single_path_splice_begin_layer(long layer_id)
 {
     std::lock_guard<std::mutex> lock(s_links_mutex);
-    if (layer_id != s_links_layer) {
+    if (s_links_on && layer_id != s_links_layer) {
         s_links_prev.swap(s_links_cur);
         s_links_cur.clear();
         s_links_layer = layer_id;
     }
+}
+void single_path_splice_capture_links(Points *dst) { s_links_capture = dst; }
+void single_path_splice_record_links(const Points &pts)
+{
+    std::lock_guard<std::mutex> lock(s_links_mutex);
+    if (s_links_on)
+        append(s_links_cur, pts);
 }
 
 void single_path_splice_loops(Polylines &loops, double max_link_distance, double stagger, const Polygons *island, bool barrier_only)
@@ -2251,34 +2278,142 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
         };
         if (pieceB.empty() || pieceA_f.empty() || pieceA_b.empty())
             return false;
-        bool   f_cross = segments_cross(pieceB.back(), cproj, pieceA_f.back(), pieceB.front());
-        bool   b_cross = segments_cross(pieceB.back(), cproj, pieceA_b.back(), pieceB.front());
+        // auto-incrocio locale: tutti i tratti del fuso entro 4 cordoni dal raccordo, a coppie
+        auto self_crosses_near_link = [&](const Polyline &pl) -> bool {
+            const size_t n = pl.points.size();
+            std::vector<size_t> near;
+            const double rr = 4. * stagger;
+            for (size_t i = 0; i < n; ++ i) {
+                const Point &p0 = pl.points[i], &p1 = pl.points[(i + 1) % n];
+                if ((p0 - cproj).cast<double>().norm() < rr || (p1 - cproj).cast<double>().norm() < rr)
+                    near.push_back(i);
+            }
+            for (size_t a = 0; a < near.size(); ++ a)
+                for (size_t b = a + 1; b < near.size(); ++ b) {
+                    const size_t i = near[a], j = near[b];
+                    if (j == i + 1 || (i == 0 && j == n - 1))
+                        continue;
+                    if (segments_cross(pl.points[i], pl.points[(i + 1) % n], pl.points[j], pl.points[(j + 1) % n]))
+                        return true;
+                }
+            return false;
+        };
+        // Ginger (2026-10-03, Davide: "in alcune connessioni si intreccia creando una zona di
+        // sovraestrusione"). Interasse minimo fra i due ponti, campionato su entrambi: con cordoni piu'
+        // larghi del passo due ponti piu' vicini di cosi' si stampano uno sopra l'altro. Il test di
+        // incrocio guarda solo le LINEE CENTRALI, e due ponti lunghi quasi paralleli in versi opposti a
+        // 0.5-1.8 mm l'uno dall'altro non si incrociano: passavano, e in anteprima sono una X di cordoni.
+        auto rung_gap = [](const Point &a1, const Point &a2, const Point &b1, const Point &b2) -> double {
+            auto seg_dist = [](const Vec2d &p, const Vec2d &s1, const Vec2d &s2) {
+                const Vec2d  d  = s2 - s1;
+                const double l2 = d.squaredNorm();
+                const double t  = l2 <= 0. ? 0. : std::clamp((p - s1).dot(d) / l2, 0., 1.);
+                return (s1 + d * t - p).norm();
+            };
+            const Vec2d A1 = a1.cast<double>(), A2 = a2.cast<double>(), B1 = b1.cast<double>(), B2 = b2.cast<double>();
+            double g = std::numeric_limits<double>::max();
+            for (int k = 0; k <= 8; ++ k) {
+                const double t = k / 8.;
+                g = std::min(g, seg_dist(A1 + (A2 - A1) * t, B1, B2));
+                g = std::min(g, seg_dist(B1 + (B2 - B1) * t, A1, A2));
+            }
+            return g;
+        };
+        // Soglia 0.6 stagger: le X misurate stavano a 0.2-0.45 stagger (due ponti in versi opposti quasi
+        // coincidenti), mentre i ponti allineati fra anelli Arachne a larghezza variabile (anelli a 3.5-4.3 mm
+        // invece che a un passo) restano a 0.63-0.82 stagger, affiancati e nello stesso verso: a 0.85 (la
+        // soglia della gorge) venivano rifiutati e il top si spezzava in piu' tratti (Bar Stool, 4 -> 10 per
+        // layer, e l'anellino centrale isolato).
+        // Con island == nullptr (trapezoidale multiline) ogni raccordo e' accettato, come prima.
+        // Anelli piccoli (raggio sotto 1.5 stagger, l'anellino centrale di un top concentrico: 9-35 mm di
+        // giro): due ponti a uno stagger non ci stanno fisicamente - l'anello e' grande come tre cordoni e si
+        // sovrappone gia' a se stesso - e con le guardie restava isolato (Bar Stool, centro dei montanti e
+        // degli sgabelli). Li' niente guardie, come prima: la sovrapposizione resta dentro pochi millimetri.
+        const double small_ring_len = 2. * M_PI * 1.5 * stagger;
+        const bool   small_ring     = Polyline(A).length() < small_ring_len || Polyline(B).length() < small_ring_len;
+        const bool   guards         = island != nullptr && ! small_ring;
+        const double min_rung_gap   = guards ? 0.6 * stagger : 0.;
+        const Point &b_exit = pieceB.back();
+        // Un ponte non deve attraversare nessuna linea gia' presente (anelli e tratti aperti, l'indice di
+        // link_valid): il test di auto-incrocio qui sotto guarda solo entro 4 cordoni dal raccordo, e un
+        // ponte lungo (lightning: 17 mm) puo' tagliare un tratto piu' in la'. Le intersezioni ai capi del
+        // ponte sono gli anelli stessi su cui atterra, e non contano.
+        // Attivo anche sugli anelli piccoli (2026-10-10): senza il veto a disco sui build_merge falliti, la fusione arriva
+        // a candidati che prima non provava, e su un anello piccolo un raccordo che ATTRAVERSA un altro anello passava
+        // (sedile z 381.6: raccordo attraverso un anello da 54 mm, 4 incroci). L'esenzione dei piccoli riguarda la
+        // distanza fra i ponti (min_rung_gap), non gli incroci con altre linee.
+        auto rung_hits_lines = [&](const Point &p, const Point &q) -> bool {
+            if (! retrace)
+                return false;
+            const double end_r2 = sqr(0.25 * stagger);
+            for (const auto &hit : retrace->intersections_with_line<false>(Line(p, q))) {
+                const Vec2d h = hit.first.template cast<double>();
+                if ((h - p.cast<double>()).squaredNorm() > end_r2 && (h - q.cast<double>()).squaredNorm() > end_r2)
+                    return true;
+            }
+            return false;
+        };
+        // Ginger (2026-10-09, sedile, fusione per superficie): OGNI ponte posato deve stare dentro l'isola, non solo il
+        // raccordo candidato (che passa da link_valid). Fra anelli concentrici dello stesso pezzo il secondo ponte corre
+        // parallelo al primo e non usciva mai; attraverso un collo a strozzatura diverge: z 98.5 un ponte da 7.8 mm con
+        // 3.3 mm sopra lo sparse, fuori dalla superficie. Solo il contenimento: le altre regole di link_valid (ripasso,
+        // aderenza al bordo sopra 3 stagger) sono per la scelta del raccordo e rifiutavano ponti buoni dentro i pezzi.
+        auto rung_valid = [&](const Point &p, const Point &q) -> bool {
+            if (island == nullptr || (q - p).cast<double>().norm() <= guard_free)
+                return true;
+            sp_profile_count(&SPProfile::clipper_calls);
+            double tot = 0.;
+            for (const Line &l : intersection_ln(Line(p, q), *island))
+                tot += l.length();
+            return tot + SCALED_EPSILON >= 0.999 * (q - p).cast<double>().norm();
+        };
+
+        // 1) VARCHI ALLINEATI. Il varco su B va da cpb a b_exit (uno stagger); quello su A va da cproj a
+        //    a_exit, uno stagger nel verso in cui a_exit cade di fronte a b_exit. A si percorre AL
+        //    CONTRARIO (da a_exit a cproj), cosi' i due ponti sono i due lati dello stesso varco:
+        //    b_exit -> a_exit e, alla chiusura, cproj -> cpb (il raccordo candidato). Su anelli concentrici
+        //    a un passo vengono radiali e paralleli a uno stagger, come il PolygonConnector di Cura.
+        //    Prima i ponti erano b_exit -> cproj e a_exit -> cpb: ciascuno legava la fine di un varco
+        //    all'inizio dell'altro, quindi diagonali per costruzione (interasse 0.71 stagger nel caso
+        //    migliore), e con un raccordo inclinato due ponti lunghi in versi opposti quasi coincidenti.
+        {
+            // Prima il verso in cui a_exit cade di fronte a b_exit, poi l'altro: su un anello piccolo (l'anellino
+            // centrale di un top concentrico, 10 mm di giro) uno stagger e' un terzo del giro e il lato "piu'
+            // vicino" puo' essere quello che incrocia - con l'altro i due ponti si aprono a V senza toccarsi.
+            const bool f_first = (pieceA_f.back() - b_exit).cast<double>().squaredNorm() <=
+                                 (pieceA_b.back() - b_exit).cast<double>().squaredNorm();
+            for (int attempt = 0; attempt < 2; ++ attempt) {
+                const Points &pieceA = (attempt == 0) == f_first ? pieceA_f : pieceA_b;
+                const Point  &a_exit = pieceA.back();
+                out.points.clear();
+                out.points.reserve(pieceA.size() + pieceB.size());
+                out.points.insert(out.points.end(), pieceB.begin(), pieceB.end());
+                out.points.insert(out.points.end(), pieceA.rbegin(), pieceA.rend());
+                if (! segments_cross(b_exit, a_exit, cproj, cpb) &&
+                    rung_gap(b_exit, a_exit, cproj, cpb) >= min_rung_gap &&
+                    ! rung_hits_lines(b_exit, a_exit) && ! rung_hits_lines(cproj, cpb) &&
+                    rung_valid(b_exit, a_exit) && ! self_crosses_near_link(out))
+                    return true;
+            }
+        }
+
+        // 2) Ripiego: la costruzione di prima (ponti b_exit -> cproj e a_exit -> cpb), accettata solo se
+        //    rispetta lo stesso interasse. Se nemmeno questa regge si passa al candidato successivo.
+        bool   f_cross = segments_cross(b_exit, cproj, pieceA_f.back(), pieceB.front());
+        bool   b_cross = segments_cross(b_exit, cproj, pieceA_b.back(), pieceB.front());
         double f_len   = (pieceA_f.back() - pieceB.front()).cast<double>().squaredNorm();
         double b_len   = (pieceA_b.back() - pieceB.front()).cast<double>().squaredNorm();
         Points &pieceA = (f_cross != b_cross) ? (b_cross ? pieceA_f : pieceA_b)
                                               : (f_len <= b_len ? pieceA_f : pieceA_b);
+        if (rung_gap(b_exit, cproj, pieceA.back(), pieceB.front()) < min_rung_gap ||
+            rung_hits_lines(b_exit, cproj) || rung_hits_lines(pieceA.back(), pieceB.front()) ||
+            ! rung_valid(b_exit, cproj) || ! rung_valid(pieceA.back(), pieceB.front()))
+            return false;
         out.points.clear();
         out.points.reserve(pieceA.size() + pieceB.size());
         out.points.insert(out.points.end(), pieceB.begin(), pieceB.end());
         out.points.insert(out.points.end(), pieceA.begin(), pieceA.end());
-        // auto-incrocio locale: tutti i tratti del fuso entro 4 cordoni dal raccordo, a coppie
-        const size_t n = out.points.size();
-        std::vector<size_t> near;
-        const double rr = 4. * stagger;
-        for (size_t i = 0; i < n; ++ i) {
-            const Point &p0 = out.points[i], &p1 = out.points[(i + 1) % n];
-            if ((p0 - cproj).cast<double>().norm() < rr || (p1 - cproj).cast<double>().norm() < rr)
-                near.push_back(i);
-        }
-        for (size_t a = 0; a < near.size(); ++ a)
-            for (size_t b = a + 1; b < near.size(); ++ b) {
-                const size_t i = near[a], j = near[b];
-                if (j == i + 1 || (i == 0 && j == n - 1))
-                    continue;
-                if (segments_cross(out.points[i], out.points[(i + 1) % n], out.points[j], out.points[(j + 1) % n]))
-                    return false;
-            }
-        return true;
+        return ! self_crosses_near_link(out);
     };
     // Ginger (2026-09-04): alberi per anello e candidati per coppia PERSISTENTI fra le passate di
     // fusione. A ogni fusione cambia solo l'anello fuso (bi) e sparisce bj: gli altri restano
@@ -2530,12 +2665,17 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
                 }
                 miss_raw[m] = std::move(raw);
             };
+            // isolato: chi aspetta qui non deve prendersi il riempimento di un'ALTRA superficie del layer (Fill.cpp
+            // le riempie in parallelo), che girerebbe con gli stati per thread di questa fusione (raccordi catturati
+            // di un candidato del top concentrico, punti preferiti, z di debug) e li cambierebbe uscendo
             if (misses.size() >= 8)
-                tbb::parallel_for(tbb::blocked_range<size_t>(0, misses.size()),
-                                  [&](const tbb::blocked_range<size_t> &r) {
-                                      for (size_t m = r.begin(); m < r.end(); ++ m)
-                                          compute_pair(m);
-                                  });
+                tbb::this_task_arena::isolate([&]() {
+                    tbb::parallel_for(tbb::blocked_range<size_t>(0, misses.size()),
+                                      [&](const tbb::blocked_range<size_t> &r) {
+                                          for (size_t m = r.begin(); m < r.end(); ++ m)
+                                              compute_pair(m);
+                                      });
+                });
             else
                 for (size_t m = 0; m < misses.size(); ++ m)
                     compute_pair(m);
@@ -2735,7 +2875,8 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
                     continue;
                 }
                 bool merged_ok = false;
-                if (link_valid(c.proj, pb)) { SPTimer sp_timer_mb(SPProfile::phSpliceMergeBuild); merged_ok = build_merge(c.i, c.j, c.v, c.s, c.proj, pb, merged_best); }
+                const bool link_ok = link_valid(c.proj, pb);
+                if (link_ok) { SPTimer sp_timer_mb(SPProfile::phSpliceMergeBuild); merged_ok = build_merge(c.i, c.j, c.v, c.s, c.proj, pb, merged_best); }
                 if (merged_ok) {
                     bi = c.i; bj = c.j; b_vert = c.v; b_seg = c.s; b_proj = c.proj; b_pb = pb;
                     b_found = true;
@@ -2746,7 +2887,18 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
                                      c.proj.x() * SCALING_FACTOR, c.proj.y() * SCALING_FACTOR, pb.x() * SCALING_FACTOR, pb.y() * SCALING_FACTOR);
                     break;
                 }
-                failed_links.emplace_back(c.proj, pb);
+                // Ginger (2026-10-10, sedile, Davide): si veta il vicinato solo quando e' il RACCORDO a essere invalido
+                // (fuori dall'isola, sopra un cordone: la zona e' sbagliata, i vicini lo sono anche loro - l'intaglio del
+                // commento sopra). Un build_merge fallito (ponti incrociati, autointersezione, ponte fuori isola) dipende
+                // dalla posizione esatta e dal verso: un candidato a 2 mm puo' riuscire. Su un anello piccolo il disco di
+                // 3 stagger copriva tutto l'anello e dopo il primo fallimento - spesso il candidato dell'isteresi - non si
+                // provava piu' nulla: 34 top spezzati sul sedile, con un candidato costruibile in 45 coppie su 46. I
+                // tentativi in piu' restano sotto il tetto max_validations.
+                // Senza isola (grid, rettilineo) non c'e' l'indice delle linee e nessun incrocio viene controllato: li' il
+                // veto resta l'unica protezione e si applica come prima (verifica 2026-10-10: stool grid 25% un incrocio
+                // su 51 layer, grid 60% un tratto avanti e indietro).
+                if (! link_ok || island == nullptr)
+                    failed_links.emplace_back(c.proj, pb);
             }
             if (b_found || budget_out || r >= max_link_distance)
                 break;
@@ -2762,7 +2914,10 @@ void single_path_splice_loops(Polylines &loops, double max_link_distance, double
                          b_pb.x() * SCALING_FACTOR, b_pb.y() * SCALING_FACTOR,
                          (b_pb - b_proj).cast<double>().norm() * SCALING_FACTOR);
         Polyline merged = std::move(merged_best);
-        { std::lock_guard<std::mutex> lock(s_links_mutex); s_links_cur.emplace_back((b_proj + b_pb) / 2); }
+        if (s_links_capture != nullptr)
+            s_links_capture->emplace_back((b_proj + b_pb) / 2);
+        else
+            single_path_splice_record_links(Points{ (b_proj + b_pb) / 2 });
         rings[bi] = std::move(merged);
         rings.erase(rings.begin() + bj);
         ring_tree[bi].reset();
@@ -5539,8 +5694,15 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
             append(bnd, p->lines());
         if (! bnd.empty() && line_w > 0.) {
             AABBTreeLines::LinesDistancer<Line> wall(bnd);
-            const double d_trip    = 0.8 * line_w;  // the gap_blocked collision distance
-            const double d_target  = line_w;        // deviated stretch: one bead off the wall
+            // Ginger (2026-10-29, matrice multiline sullo stool): nel passaggio intermedio del
+            // connect-before-multiply questa e' una centerline che multiline_fill allarga a ml cordoni.
+            // Un tratto a UN cordone dalla camminata di bordo diventava, allargato, un binario sopra il
+            // binario interno della camminata (cubic ml2 layer 186: 66 mm a 0.36 mm). Due tratti
+            // paralleli si allargano senza sovrapporsi solo se distano ml cordoni: la soglia e la
+            // destinazione scalano con ml. A ml == 1 e nell'emissione finale non cambia niente.
+            const double ml_k      = params.multiline_intermediate ? double(std::max(1, params.multiline)) : 1.;
+            const double d_trip    = (ml_k - 0.2) * line_w; // the gap_blocked collision distance (0.8 bead at ml 1)
+            const double d_target  = ml_k * line_w;         // deviated stretch: ml beads off the wall
             const double end_guard = 2.0 * line_w;
             const double scan_step = 0.5 * line_w;
             const double min_run   = 1.5 * line_w;  // the gap_blocked coincidence threshold
@@ -5636,7 +5798,8 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
                         others.emplace(other_lines);
                     for (size_t r = 0; r < runs.size(); ++ r) {
                         double coinc = 0.; // parallel-coincident stretch vs the other fill lines
-                        for (double s = runs[r].first; s <= runs[r].second + 1e-9 && coinc <= 1.5 * line_w; s += scan_step) {
+                        bool   neck  = false;
+                        for (double s = runs[r].first; s <= runs[r].second + 1e-9 && coinc <= 1.5 * line_w && ! neck; s += scan_step) {
                             const Point  q = point_at(pl, std::min(s, runs[r].second));
                             const auto [d, li, np] = wall.distance_from_lines_extra<false>(q);
                             const Line  &bl  = bnd[size_t(li)];
@@ -5646,13 +5809,23 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
                                 continue;
                             const Vec2d nrm(-dir.y() / dn, dir.x() / dn); // left normal = inward
                             const Point dev((Vec2d(np.x(), np.y()) + nrm * d_target).cast<coord_t>());
+                            // Ginger (2026-10-30, verifica su figure cubic ml3): a ml cordoni lo
+                            // spostamento e' grande (5.7 mm) e in un collo stretto il punto finiva
+                            // oltre il bordo opposto; senza ritaglio finale il nastro allargato usciva
+                            // dal muro esterno (layer 37: 2.3 mm). Il bordo qui e' gia' la superficie
+                            // ristretta di mezzo nastro: basta che il punto spostato stia dentro,
+                            // altrimenti il tratto resta com'era. Non serve di piu': chiedere anche
+                            // distanza dagli altri tratti di bordo scartava deviazioni buone e il
+                            // connect cambiava giro (stool cubic ml3 layer 80: +45% di sparse).
+                            if (params.multiline_intermediate && wall.distance_from_lines<true>(dev) > - 0.1 * line_w)
+                                neck = true;
                             if (others) {
                                 // Same physical rule as everywhere else: only RIDING another line
                                 // is a collision - parallel (<25deg) closer than 0.8 bead for more
                                 // than 1.5 bead accumulated. Passing near a chord end at an angle
                                 // is the normal neighborhood of the fillet and must not veto.
                                 const auto [od, oi, onp] = others->distance_from_lines_extra<false>(dev);
-                                if (std::abs(od) < 0.8 * line_w) {
+                                if (std::abs(od) < d_trip) {
                                     const Line  &ol = (*others).get_line(size_t(oi));
                                     const Vec2d  ot = (ol.b - ol.a).cast<double>();
                                     const double on = ot.norm();
@@ -5663,8 +5836,8 @@ void Fill::connect_infill(Polylines &&infill_ordered, const std::vector<const Po
                             if (repl[r].empty() || (dev - repl[r].back()).cast<double>().norm() > 0.2 * line_w)
                                 repl[r].emplace_back(dev);
                         }
-                        if (coinc > 1.5 * line_w)
-                            repl[r].clear(); // would ride another line: keep the original geometry
+                        if (coinc > 1.5 * line_w || neck)
+                            repl[r].clear(); // would ride another line or leave the region: keep the original geometry
                     }
                 }
                 {
@@ -6289,18 +6462,26 @@ void Fill::chain_or_connect_infill(Polylines &&infill_ordered, const ExPolygon &
             // be required). Filtering the OUTPUT (not the input) is what makes it robust: it never touches
             // the short scanlines of line patterns that connect_infill joins into the path. Real small
             // islands ("feet", ~8 mm) and the big interior trees (tens of mm) are kept.
-            if (params.connect_polygons && line_w > 0.) {
-                const double max_stray = 1.5 * line_w;
-                polylines_out.erase(std::remove_if(polylines_out.begin() + out_start, polylines_out.end(),
-                    [max_stray](const Polyline &pl) {
-                        if (pl.size() < 2)
-                            return true;
-                        const BoundingBox bb = pl.bounding_box();
-                        return double(std::max(bb.size().x(), bb.size().y())) < max_stray;
-                    }), polylines_out.end());
-            }
+            drop_stray_fragments(polylines_out, out_start, params, spacing);
         }
     }
+}
+
+void Fill::drop_stray_fragments(Polylines &polylines_out, size_t from, const FillParams &params, double spacing)
+{
+    if (! params.connect_polygons || from >= polylines_out.size())
+        return;
+    const double line_w = params.flow.scaled_width() > 0 ? double(params.flow.scaled_width()) : scale_(spacing);
+    if (line_w <= 0.)
+        return;
+    const double max_stray = 1.5 * line_w;
+    polylines_out.erase(std::remove_if(polylines_out.begin() + from, polylines_out.end(),
+        [max_stray](const Polyline &pl) {
+            if (pl.size() < 2)
+                return true;
+            const BoundingBox bb = pl.bounding_box();
+            return double(std::max(bb.size().x(), bb.size().y())) < max_stray;
+        }), polylines_out.end());
 }
 
 // Extend the infill lines along the perimeters, this is mainly useful for grid aligned support, where a perimeter line may be nearly

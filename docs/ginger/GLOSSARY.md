@@ -419,6 +419,16 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   with Internal solid as top surface it is a top anyway). Migration: both inherit `connect_infill`, so
   existing projects slice identically. Connect infill now means the SPARSE only.
 
+- **Even rings only** (`concentric_even_beads`, Strength › Top/bottom shells, 2026-10-09, default off; the only
+  GUI knob since 2026-10-23: `concentric_max_bead_width` 170 %, `concentric_min_hairpin_width` 55 %,
+  `concentric_band_beads` 6 are fixed - not in the GUI, the preset nor the object menu, kept only as CLI overrides
+  for tests and clamped in FillConcentric to [2 × min bead, 300 %], [30 %, 55 %], [2, 20]) — Concentric pattern on a connected surface: Arachne (EvenBeadingStrategy) always lays an EVEN
+  number of beads, so the patch is closed rings fused into one path, without the open odd bead in the middle
+  (orphans/blobs) nor the narrow split pairs. The leftover goes to a central band of rings within
+  [0.85 nozzle, maximum]; narrow strips become a hairpin down to the hairpin width. Replaces the split candidate
+  where on. The concentric fill's Arachne parameters are otherwise hard-coded: the process' Arachne settings
+  (min bead width, distribution count, transitions) drive only the walls. See DFM "Even rings only".
+
 - **Unfillable solid returns to sparse** (`return_unfillable_solid_to_sparse`, PrintObject.cpp, 2026-10-02/03)
   — The PART of an internal-solid region that its pattern cannot print is given back to the sparse at
   classification time, so the sparse is computed with it and reaches the wall, instead of leaving a hole
@@ -441,6 +451,13 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   (`continuous_path_infill_ring_always`) lays the ring; the Bar Stool numbers above are with it on. Under a
   0% sparse modifier the returned zone is (correctly) void. Top and bottom are untouched (visible skin).
   Debug `GINGER_SOLID2SPARSE_DEBUG=1` -> `[SOLID2SPARSE]`.
+  2026-10-10 (sedile, "sacche vuote dove c'era il solido"): the returned pieces did not merge with the sparse
+  next to them (`union_ex` without tolerance, 1358 of 1392 pieces left as their own sparse island, 77 % within
+  0.01 mm of it) and an island narrower than 1.5 spacings is shrunk to nothing by the filler. Now: (1) the merge is
+  a 0.02 mm closing, minus the solid kept; (2) a piece touching no sparse is not returned (it stays solid);
+  (3) with Internal solid as top the opening is computed on solid ∪ top of the layer (they print together: a strip
+  glued to a top is printable). Sedile returned zone left empty 3253 -> 677 mm2·layer (return off: 789), empty
+  clusters >= 10 mm2·layer 74 -> 6; Bar Stool wall gap unchanged.
 
 - **Internal solid as top surface** (`solid_infill_as_top`, Strength › Infill) — The internal solid
   inherits the top's pattern, flow and (through the role) speed and acceleration, so a solid patch
@@ -735,6 +752,13 @@ Aligned to OrcaSlicer PR **#11435** (Clipper2 multiline), **#11765**
   crop must go because the ring's wall-adjacent flank deliberately rides
   outside the contracted surface. Re-enabling the connector there without
   restoring the crop crashes the graph builder; see DFM §2.4b.
+  **Doubled beads at ml ≥ 2 come from the widening, not from the splice**
+  (2026-10-30, stage dumps on 40 layers): two centerline stretches closer
+  than `ml` beads overlap once widened. Hence, in the intermediate pass
+  (`FillParams::multiline_intermediate`), the boundary-grazing deviation
+  shifts by `ml` beads and stays inside the inset region (DFM §2.4), and
+  pocket holes under 1.5 beads are dropped after widening
+  (`drop_tiny_widening_holes`, FillRectilinear.cpp; DFM §2.4b).
 
 - **Clipper2** — Vendored polygon-clipping lib v1.5.2 in
   `deps_src/clipper2/` (mirror of OrcaSlicer, incl. `clipper2_z`). Linked as
