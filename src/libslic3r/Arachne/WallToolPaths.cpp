@@ -515,13 +515,17 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
     
     const int wall_distribution_count = this->m_params.wall_distribution_count;
     const size_t max_bead_count = (inset_count < std::numeric_limits<coord_t>::max() / 2) ? 2 * inset_count : std::numeric_limits<coord_t>::max();
+    // Arachne lavora in PASSI (bead_width_x e' il passo): le larghezze di estrusione si convertono. Mai sotto mezza
+    // altezza di layer: una larghezza minuscola dava un passo negativo e Flow interrompeva lo slicing.
+    auto even_spacing = [this](float width) {
+        const float h = float(this->layer_height);
+        return scaled<coord_t>(Flow::rounded_rectangle_extrusion_spacing(std::max(width, 0.5f * h), h));
+    };
     const auto beading_strat = this->m_params.even_max_bead_width > 0.f ?
         BeadingStrategyPtr(std::make_unique<EvenBeadingStrategy>(bead_width_x,
-            // Arachne lavora in PASSI (bead_width_x e' il passo): le larghezze di estrusione si convertono
-            scaled<coord_t>(Flow::rounded_rectangle_extrusion_spacing(unscaled<float>(min_bead_width), float(this->layer_height))),
-            scaled<coord_t>(Flow::rounded_rectangle_extrusion_spacing(this->m_params.even_min_pair_width > 0.f ? this->m_params.even_min_pair_width :
-                                                                      unscaled<float>(min_bead_width), float(this->layer_height))),
-            scaled<coord_t>(Flow::rounded_rectangle_extrusion_spacing(this->m_params.even_max_bead_width, float(this->layer_height))),
+            even_spacing(unscaled<float>(min_bead_width)),
+            even_spacing(this->m_params.even_min_pair_width > 0.f ? this->m_params.even_min_pair_width : unscaled<float>(min_bead_width)),
+            even_spacing(this->m_params.even_max_bead_width),
             coord_t(this->m_params.even_band), wall_transition_length, transitioning_angle)) :
         BeadingStrategyFactory::makeStrategy
         (

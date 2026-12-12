@@ -2453,14 +2453,16 @@ void PrintConfigDef::init_fff_params()
     def->tooltip    = L("Concentric pattern with connected surfaces: always lay an even number of beads across a patch, "
                         "so every patch is made of closed rings fused into one path, without an open single bead in "
                         "the middle (a short stub or a blob on the surface). The leftover width is spread over a "
-                        "central band of rings, between the minimum bead width and the maximum below; the outer rings "
-                        "keep the nominal width. Narrow strips become a hairpin of two narrower beads.");
+                        "central band of 6 rings, from 85% to 170% of the nozzle diameter; the outer rings keep the "
+                        "nominal width. Narrow strips become a hairpin of two narrower beads, down to 55% of the "
+                        "nozzle diameter.");
     def->mode       = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
     def             = this->add("concentric_max_bead_width", coFloatOrPercent);
     def->label      = L("Maximum ring width");
-    def->category   = L("Strength");
+    // fixed value: not in the GUI nor in the preset (CLI override for tests only), no category = no object menu
+    def->category   = "";
     def->tooltip    = L("Even rings only: the widest bead the central band may print to stay with an even count. "
                         "If expressed as a %, it will be computed over the nozzle diameter.");
     def->sidetext   = L("mm or %");
@@ -2469,11 +2471,12 @@ void PrintConfigDef::init_fff_params()
     def->max        = 1000;
     def->max_literal = 20;
     def->mode       = comAdvanced;
-    def->set_default_value(new ConfigOptionFloatOrPercent(165., true));
+    def->set_default_value(new ConfigOptionFloatOrPercent(170., true));
 
     def             = this->add("concentric_min_hairpin_width", coFloatOrPercent);
     def->label      = L("Minimum hairpin width");
-    def->category   = L("Strength");
+    // fixed value: not in the GUI nor in the preset (CLI override for tests only), no category = no object menu
+    def->category   = "";
     def->tooltip    = L("Even rings only: a strip too narrow for two normal beads is printed as a hairpin of two beads "
                         "down to this width; below twice this width it stays a single bead. "
                         "If expressed as a %, it will be computed over the nozzle diameter.");
@@ -2487,7 +2490,8 @@ void PrintConfigDef::init_fff_params()
 
     def             = this->add("concentric_band_beads", coInt);
     def->label      = L("Central band rings");
-    def->category   = L("Strength");
+    // fixed value: not in the GUI nor in the preset (CLI override for tests only), no category = no object menu
+    def->category   = "";
     def->tooltip    = L("Even rings only: how many central rings share the leftover width. The other rings keep the "
                         "nominal width, so they stay exact offsets of each other.");
     def->min        = 2;

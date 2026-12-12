@@ -657,9 +657,6 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
         const bool even_ok  = (conc_top && config->opt_bool("connect_top_surface") && has_solid_infill) ||
                               (conc_bot && config->opt_bool("connect_bottom_surface") && has_bottom_shell);
         toggle_field("concentric_even_beads", even_ok);
-        const bool even_on = even_ok && config->opt_bool("concentric_even_beads");
-        for (const char *k : { "concentric_max_bead_width", "concentric_min_hairpin_width", "concentric_band_beads" })
-            toggle_field(k, even_on);
     }
     toggle_field("top_surface_density", has_top_shell);
     toggle_field("bottom_surface_density", has_bottom_shell);

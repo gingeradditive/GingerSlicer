@@ -220,7 +220,7 @@ to 4.47 mm, odd bead 2.55-5.1 mm. The concentric fill's Arachne parameters are h
 2022): the process' Arachne settings only drive the walls. A closed path crosses every section an even number of
 times, so the fix is the count: `EvenBeadingStrategy` (Arachne/BeadingStrategy) always picks an EVEN count, the one
 whose variable beads are nearest to the nominal width inside [0.85 nozzle, `concentric_max_bead_width`] (165 %,
-~5 mm on a 3 mm nozzle; with a 5 mm ceiling an even count fits every patch wider than ~5 mm); n = 2 down to
+~5 mm on a 3 mm nozzle; 170 % since 2026-10-23, see "One knob"; with a 5 mm ceiling an even count fits every patch wider than ~5 mm); n = 2 down to
 `concentric_min_hairpin_width` (55 %), one bead only on a true sliver. The leftover goes to a central band of
 `concentric_band_beads` (6) rings, the outer rings stay at the nominal spacing (exact offsets). All widths are
 converted to SPACINGS (Arachne's unit here). Arachne steps one bead at a time in its transitions: n -> n+1 is anchored
@@ -237,6 +237,31 @@ travel, excess about equal; poppot p3 top runs 24 -> 3; sedile crossings 7 -> 0,
 travel in/out of tops 9.45 -> 7.22 m; stool excess -18 %; slicing 5-10 % faster. Left: small pinches of the centre
 pair where the thickness oscillates around a boundary (Arachne dissolves one transition step at a time; the real fix
 is a 2-step transition in SkeletalTrapezoidation), isolated hairpin loops on very small tops.
+
+**Coincident steps are filtered as a pair (2026-10-23, poppot p1).** The open pieces left with even rings on (stubs
+printed alone after 87-225 mm travels, merged loops opened by a 54-133 mm tail) were whole stretches on the ODD count:
+`SkeletalTrapezoidation::filterTransitionMids` smooths a thickness bump or dip shorter than `transition_filter_dist`
+(100 mm) and within `allowed_filter_deviation` (2.25 mm for even rings, FillConcentric), but `dissolveNearbyTransitions`
+matches transitions by `lower_bead_count`, so of the two coincident steps n -> n+1 -> n+2 it dissolved ONE: a bump
+went n+2 -> n+1, a dip n -> n+1, and Arachne laid the odd middle bead as an open line; `single_path_splice_loops`
+then hung the merged loop on it. Now, when `getTransitionThickness(n) == getTransitionThickness(n+1)` and both sit
+at the same position on the edge (and on the matched edges), the pair is dissolved whole: bump n+2 -> n, dip
+n -> n+2, central end -> n or n+2. Strategies whose steps never coincide (walls, default concentric) keep the old
+path, byte-identical. Verified old vs new: poppot even ON open top pieces p1 5 -> 0, p3 1 -> 0, p4 2 -> 0, p5 6 -> 1,
+sedile 11 -> 1, knee 16 -> 1 (the leftovers are spliced beads with a 0.38 mm gap, pre-existing); travel and top
+retractions down, empty area down, deterministic, same slicing time; even OFF byte-identical. Side effects: a bump
+back to n can exceed `concentric_max_bead_width` by ~1 % (knee L177, 11 mm), and a few patch tips shorten by
+1.5-2 mm (new spots of 1-3 mm2; each project's empty area still goes down).
+
+**One knob (2026-10-23).** The night test broke the three width settings silently: maximum 0 switched the strategy off
+while FillConcentric still believed it on (worse than off), maximum below 2 x min bead (170 % with the fixed 0.85
+nozzle minimum) left the 2 -> 4 step with no feasible width (4 beads under the minimum), hairpin >= 65 % brought back
+the open single bead, tiny values aborted with a negative Flow spacing. They are tuning of the algorithm, not of the
+print, so only `concentric_even_beads` stays in the GUI; maximum 170 %, hairpin 55 %, band 6 are fixed (removed from
+Tab, ConfigManipulation, the preset list and, with an empty category, the per-object menu). The keys stay defined for
+CLI overrides in tests (`--concentric-band-beads=2` was the decisive control above) and FillConcentric clamps them to
+[2 x min bead, 300 %], [30 %, 55 %] (60 % already reopens single beads: sedile 57 open pieces), [2, 20]; WallToolPaths converts widths to spacings with a floor of half the layer
+height, so no value can abort the slice. Projects saved with 165 % now slice at 170 %. Verified: identical G-code to 165 % on every project, because the maximum binds only when 2 x max spacing < 4 x min spacing, i.e. layer height under ~0.23 nozzle (pellet profiles are at 0.37-0.5); 250-400 % are identical too. Headless still reads these keys from a 3MF (clamped), the GUI drops them on load.
 
 **The centre of a concentric top (2026-10-04/05, Bar Stool).** Arachne lays rings as long as they fit;
 inside the last one a blob stays empty (Bar Stool plate 2, last two layers: 13-23 mm2 per stool, a

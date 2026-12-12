@@ -325,9 +325,10 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   with Internal solid as top surface it is a top anyway). Migration: both inherit `connect_infill`, so
   existing projects slice identically. Connect infill now means the SPARSE only.
 
-- **Even rings only** (`concentric_even_beads`, with `concentric_max_bead_width` 165 %,
-  `concentric_min_hairpin_width` 55 %, `concentric_band_beads` 6; Strength › Top/bottom shells, 2026-10-09,
-  default off) — Concentric pattern on a connected surface: Arachne (EvenBeadingStrategy) always lays an EVEN
+- **Even rings only** (`concentric_even_beads`, Strength › Top/bottom shells, 2026-10-09, default off; the only
+  GUI knob since 2026-10-23: `concentric_max_bead_width` 170 %, `concentric_min_hairpin_width` 55 %,
+  `concentric_band_beads` 6 are fixed - not in the GUI, the preset nor the object menu, kept only as CLI overrides
+  for tests and clamped in FillConcentric to [2 × min bead, 300 %], [30 %, 55 %], [2, 20]) — Concentric pattern on a connected surface: Arachne (EvenBeadingStrategy) always lays an EVEN
   number of beads, so the patch is closed rings fused into one path, without the open odd bead in the middle
   (orphans/blobs) nor the narrow split pairs. The leftover goes to a central band of rings within
   [0.85 nozzle, maximum]; narrow strips become a hairpin down to the hairpin width. Replaces the split candidate

@@ -547,14 +547,22 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
         input_params.wall_distribution_count = 1;
         // Ginger (2026-10-09, poppot, Davide: "dare piu' margine di spessore per fittare con anelli pari"):
         // concentric_even_beads = con connect, numero di cordoni sempre PARI (EvenBeadingStrategy): anelli chiusi, nessun
-        // cordone dispari aperto al centro; il candidato split non serve piu'. Larghezze dal process (concentric_*).
+        // cordone dispari aperto al centro; il candidato split non serve piu'.
+        // 2026-10-23 (test notturno, Davide: "in gui quante variabili devi settare?"): in GUI resta solo il toggle.
+        // Larghezza massima, forcina e banda non sono nel preset (valori fissi = i default); le chiavi restano per
+        // l'override da riga di comando nelle prove, sempre riportate in una finestra sicura: fuori da questa la
+        // strategia si rompeva in silenzio (max 0 = mezzo spento, max < 2 * minimo = 4 cordoni sotto il minimo nel
+        // passaggio 2 -> 4, forcina > 55 % = cordone singolo aperto (60 % riapre gia' i pezzi, verifica 2026-10-23), valori minuscoli = passo negativo e abort).
         const PrintRegionConfig *rc = params.config;
         const bool even_beads = params.connect_polygons && rc != nullptr && rc->concentric_even_beads.value;
         const Arachne::WallToolPathsParams base_params = input_params; // i parametri di sempre (regola delle schegge)
         if (even_beads) {
-            input_params.even_max_bead_width = float(rc->concentric_max_bead_width.get_abs_value(min_nozzle_diameter));
-            input_params.even_min_pair_width = float(rc->concentric_min_hairpin_width.get_abs_value(min_nozzle_diameter));
-            input_params.even_band           = std::max(2, rc->concentric_band_beads.value);
+            const double min_bead = input_params.min_bead_width;
+            input_params.even_max_bead_width = float(std::clamp(rc->concentric_max_bead_width.get_abs_value(min_nozzle_diameter),
+                                                                2. * min_bead, 3. * min_nozzle_diameter));
+            input_params.even_min_pair_width = float(std::clamp(rc->concentric_min_hairpin_width.get_abs_value(min_nozzle_diameter),
+                                                                0.30 * min_nozzle_diameter, 0.55 * min_nozzle_diameter));
+            input_params.even_band           = std::clamp(rc->concentric_band_beads.value, 2, 20);
             // un avvallamento dello spessore di dT sposta ogni cordone della banda di dT / banda: il filtro delle
             // transizioni puo' spianarne di piu' (pizzicature della coppia centrale)
             input_params.wall_transition_filter_deviation = float(0.25 * min_nozzle_diameter * 0.5 * input_params.even_band);
