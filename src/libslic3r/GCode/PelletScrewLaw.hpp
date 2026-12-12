@@ -102,6 +102,9 @@ struct Knobs {
     // Filament "Anchor" (mm3 delivered, 0 = the characterization's formula): the standing injection at every restart,
     // bounded by the restart volume f G1 and the extrude-only limit like the formula's.
     double anchor = 0.;
+    // Filament "Short runs minimum speed" (mm/s, 0 = off): a run too short for the whole restart + END is slowed down to the
+    // highest speed cap where the plan is full, never below this (PelletScrewLaw::short_run_cap).
+    double short_run_min_v = 0.;
     double k_r(double v, double A, double eta) const;
     double k_e(double v, double A, double eta, bool wall = false) const;
 };
@@ -374,6 +377,7 @@ public:
         size_t user_pauses = 0;        // print pauses / filament changes seen (timed as machine.pause_assumed_s)
         size_t chunk_splits = 0;       // run apparently continuing across a chunk boundary (no stop): split there
         size_t full = 0, fast_end_trunc = 0, fast_trunc = 0;   // short-run policy B outcomes (planned, not emitted)
+        size_t short_slowed = 0, short_at_min = 0;             // runs slowed down by short_run_min_v (of which at the minimum)
         size_t unsupported_runs = 0;   // runs with arcs
         size_t over_flow = 0;          // runs with Q = eta A v > FLOW_GUARD_FACTOR * q_max (start or end)
         size_t bad_runs = 0;           // v or A not positive -> no plan
@@ -457,6 +461,9 @@ private:
     void integrate(const ScrewLaw::Move &m, ScrewLaw::ModelState &st, long long &grid);
     void analyse(std::vector<std::pair<size_t, std::string>> *notes);   // runs + model + plans (+ notes)
     const std::vector<ScrewLaw::Segment> &end_design(double v, double A, double k_c, double &L_end);
+    // EMIT: speed cap (mm/s) of a short run (Knobs::short_run_min_v), 0 = none: the slicer speeds
+    double short_run_cap(double v, double A, double v_e, double A_e, double L, const ScrewLaw::ModelState &st, double comp,
+                         bool wall);
     void log_line(const std::string &s) const;
     void log_cli(const std::string &s) const;  // log + stderr (the CLI shows only stderr)
     // kp2.parse kinematics of a linear (or arc) move: m.e, m.f, m.accel set; fills plan, L, v, a, epm, dir, eonly
@@ -552,6 +559,7 @@ private:
     // emitter state (across chunks): the printer state after the EMITTED lines
     std::vector<ScrewLaw::Move> m_piece;       // emitted plan moves not timed yet
     double m_emit_f = 600., m_emit_accel = 0.; // modal F / ACCEL (as written) of the emitted stream
+    double m_run_v_cap = 0.;                   // EMIT: speed cap (mm/s) of the run being emitted, 0 = none (short_run_cap)
     double m_epos[3] { 0., 0., 0. };           // emitted position (as written, rounded)
     // Stop exit still lifted (2026-10-30): the head stays at m_exit_zhop over the input moves of the gap until the slicer
     // moves Z itself (then its Z is the real one again) or the next run starts (then ";_ERS_EXIT down" to m_exit_z0).

@@ -1565,10 +1565,14 @@ std::unique_ptr<PelletScrewLaw> PelletScrewLaw::create(const PrintConfig &config
     if (!config.screw_law_restart_scale.values.empty()) lp.knobs.restart_scale = config.screw_law_restart_scale.get_at(0);
     if (!config.screw_law_coast_scale.values.empty())   lp.knobs.coast_scale   = config.screw_law_coast_scale.get_at(0);
     if (!config.screw_law_anchor.values.empty())        lp.knobs.anchor        = config.screw_law_anchor.get_at(0);
+    if (!config.screw_law_short_run_min_speed.values.empty())
+        lp.knobs.short_run_min_v = config.screw_law_short_run_min_speed.get_at(0);
     if (!(lp.knobs.restart_scale > 0.) || !(lp.knobs.coast_scale > 0.))
         throw Slic3r::RuntimeError("Pellet screw law: the restart / coasting scales must be > 0 (Filament > Screw law)");
     if (!(lp.knobs.anchor >= 0.))
         throw Slic3r::RuntimeError("Pellet screw law: the anchor must be >= 0 (Filament > Screw law)");
+    if (!(lp.knobs.short_run_min_v >= 0.))
+        throw Slic3r::RuntimeError("Pellet screw law: the short runs minimum speed must be >= 0 (Filament > Screw law)");
     BOOST_LOG_TRIVIAL(info) << "[SCREWLAW] law loaded from " << path << " (" << lp.version << "): knobs k_r " << lp.knobs.kr_0
                             << (lp.knobs.kr_1 != 0. ? " (sloped)" : "") << ", k_e " << lp.knobs.ke_0 << (lp.knobs.ke_1 != 0. ? " (sloped)" : "")
                             << (lp.knobs.ke_wall_set ? ", ke_wall set" : ", ke_wall = k_e") << ", reverse " << lp.stop.reverse_mm3
@@ -2138,6 +2142,74 @@ const std::vector<ScrewLaw::Segment> &PelletScrewLaw::end_design(double v, doubl
     return res.first->second.second;
 }
 
+// Short runs slowed down (Knobs::short_run_min_v). The restart and the END last about a fixed time, so their length shrinks
+// with the speed: a run too short for both at the slicer speeds gets them whole under a speed cap. The cap is the largest
+// whole mm/s between the minimum and the run's top speed whose plan is full (restart at min(v, cap), END at min(v_e, cap)),
+// every candidate checked with the same deficits, restart and END design as the emission; when not even the minimum gives a
+// full plan the cap is the minimum and the law cuts the END as before. The cap only lowers: moves the slicer already prints
+// slower (bridges, overhangs, layer-time slowdown) keep their speed. The search starts from top x L / (restart + END) (lengths
+// ~ speed) and gallops from there: the END designs hardly ever repeat (A varies run to run: 31 cache hits on 18k runs), so
+// every candidate costs a design.
+double PelletScrewLaw::short_run_cap(double v, double A, double v_e, double A_e, double L, const ScrewLaw::ModelState &st,
+                                     double comp, bool wall)
+{
+    using namespace ScrewLaw;
+    const double v_min = m_lp.knobs.short_run_min_v, top = std::max(v, v_e);
+    if (!(v_min > 0.) || !(top > v_min) || !(v > 0.) || !(v_e > 0.))
+        return 0.;
+    const double eta = m_lp.mach.eta;
+    auto full_at = [&](double cap, double *need) {
+        const double vk = std::min(v, cap), vek = std::min(v_e, cap);
+        double G1 = 0., D2 = 0.;
+        ScrewLaw::deficits(m_lp.model, eta * A * vk, st, G1, D2);
+        const RestartParams prm = ScrewLaw::restart_params(vk, A, m_lp);
+        const double G1c = G1 + (comp > 0. ? comp / prm.f : 0.);
+        double L_end = 0.;
+        const std::vector<Segment> &end = end_design(vek, A_e, m_lp.knobs.k_e(vek, A_e, eta, wall), L_end);
+        const PlannedRun pr = ScrewLaw::plan_run(vk, A, L, G1c, D2, m_lp, wall, &end);
+        if (need != nullptr) *need = pr.L_fast + pr.L_end;
+        return pr.plan == RunPlan::Full;
+    };
+    double need = 0.;
+    if (full_at(top, &need))
+        return 0.;
+    ++m_stats.short_slowed;
+    const int lo = int(std::ceil(v_min - 1e-9));     // lowest whole mm/s allowed
+    const int hi = int(std::ceil(top - 1e-9)) - 1;   // highest whole mm/s below the run's top speed
+    if (hi < lo) {
+        ++m_stats.short_at_min;
+        return v_min;
+    }
+    // good: a cap checked full (-1 = none yet); bad: a cap checked not full (hi + 1 = no cap)
+    int good = -1, bad = hi + 1, step = 1;
+    const int s0 = std::clamp(need > 0. ? int(std::floor(top * L / need)) : lo, lo, hi);
+    if (full_at(double(s0), nullptr)) {
+        good = s0;
+        while (good < hi) {
+            const int t = std::min(hi, good + step);
+            if (full_at(double(t), nullptr)) { good = t; step *= 2; }
+            else                             { bad = t; break; }
+        }
+    } else {
+        bad = s0;
+        while (bad > lo) {
+            const int t = std::max(lo, bad - step);
+            if (full_at(double(t), nullptr)) { good = t; break; }
+            bad = t; step *= 2;
+        }
+    }
+    if (good < 0) {
+        ++m_stats.short_at_min;
+        return v_min;
+    }
+    while (bad - good > 1) {
+        const int mid = (good + bad) / 2;
+        if (full_at(double(mid), nullptr)) good = mid;
+        else                               bad = mid;
+    }
+    return double(good);
+}
+
 void PelletScrewLaw::analyse(std::vector<std::pair<size_t, std::string>> *notes)
 {
     using namespace ScrewLaw;
@@ -2689,7 +2761,8 @@ void PelletScrewLaw::lay_block(Out &o, Path &path, const std::vector<ScrewLaw::S
 {
     using namespace ScrewLaw;
     const double l_stand = m_lp.mach.l_stand;
-    const std::vector<Segment> segs = rampup ? segs_in : smooth_end_steps(segs_in, l_stand, path.cur().f / 60.);
+    const double v_in = m_run_v_cap > 0. ? std::min(path.cur().f / 60., m_run_v_cap) : path.cur().f / 60.;
+    const std::vector<Segment> segs = rampup ? segs_in : smooth_end_steps(segs_in, l_stand, v_in);
     auto smooth = [&](const Segment &q) {
         return q.L >= l_stand && (q.kind == SegKind::Tail || q.kind == SegKind::Coast || q.kind == SegKind::Acc || q.kind == SegKind::Taper);
     };
@@ -2780,7 +2853,9 @@ void PelletScrewLaw::lay_plain(Out &o, Path &path, double target)
     using namespace ScrewLaw;
     advance(o, path, target, [&](size_t k, double a, double b) {
         const Move &m = (*path.M)[path.P[k]];
-        if (a <= path.S[k] + 1e-9 && b >= path.S[k + 1] - 1e-9) {
+        // a slowed short run: the moves faster than the cap are rewritten at the cap, the slower ones stay as they are
+        const bool slowed = m_run_v_cap > 0. && m.f > m_run_v_cap * 60.;
+        if (!slowed && a <= path.S[k] + 1e-9 && b >= path.S[k + 1] - 1e-9) {
             put_verbatim(o, m);
             ++m_stats.verbatim_run_moves;
             m_stats.E_runs_out += m.e;
@@ -2791,7 +2866,11 @@ void PelletScrewLaw::lay_plain(Out &o, Path &path, double target)
         double p1[3];
         path.point(k, b, p1);
         const bool z = std::abs(m.p1[2] - m.p0[2]) > 1e-9;
-        put_law_move(o, m, p1, z, path.decimals(k, b), std::llround(m.e * piece / m.L * 1e5), m.f, "_ERS_SPLIT", true);
+        const long long e_units = std::llround(m.e * piece / m.L * 1e5);
+        if (slowed)
+            put_law_move(o, m, p1, z, path.decimals(k, b), e_units, m_run_v_cap * 60., "_ERS_SLOW", false);
+        else
+            put_law_move(o, m, p1, z, path.decimals(k, b), e_units, m.f, "_ERS_SPLIT", true);
     });
 }
 
@@ -3414,7 +3493,8 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
     if (run.arc) fail("arc moves (G2/G3) inside a run at " + loc() + ": disable arc fitting (enable_arc_fitting = 0)", &run);
     for (size_t i = run.first; i <= run.last; ++i)
         if (M[i].motion && M[i].rel_xyz) fail("relative XYZ (G91) inside a run at " + loc() + " is not supported", &run);
-    const double v = run.v_start, A = run.A_start, v_e = run.v_end, A_e = run.A_end;
+    double v = run.v_start, v_e = run.v_end;   // scaled below for a slowed short run
+    const double A = run.A_start, A_e = run.A_end;
     const double Q = eta * A * v, Q_e = eta * A_e * v_e;
     for (size_t i = run.first; i <= run.last; ++i) if (M[i].type == MoveType::Extrude) m_stats.E_runs_in += M[i].e;
     if (!(v > 0. && A > 0. && v_e > 0. && A_e > 0.)) {   // cannot happen with E > 0 moves; kept verbatim
@@ -3465,11 +3545,13 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
         t_stop = t_r - t_prev_end;
         ++m_stats.stops;
     }
-    // ---- plan
-    double G1 = 0., D2 = 0.;
-    ScrewLaw::deficits(m_lp.model, Q, st, G1, D2);
-    const RestartParams prm = ScrewLaw::restart_params(v, A, m_lp);
+    // ---- plan (a short run is first slowed down, Knobs::short_run_min_v: every speed of the run capped at m_run_v_cap)
     const double comp = m_pending_comp;
+    m_run_v_cap = short_run_cap(v, A, v_e, A_e, L, st, comp, run.layer >= 2);
+    if (m_run_v_cap > 0.) { v = std::min(v, m_run_v_cap); v_e = std::min(v_e, m_run_v_cap); }
+    double G1 = 0., D2 = 0.;
+    ScrewLaw::deficits(m_lp.model, eta * A * v, st, G1, D2);
+    const RestartParams prm = ScrewLaw::restart_params(v, A, m_lp);
     const double G1c = G1 + (comp > 0. ? comp / prm.f : 0.);
     if (comp > 0.) { ++m_stats.comp_applied; m_stats.comp_mm3 += comp; m_pending_comp = 0.; }
     const bool wall = run.layer >= 2;
@@ -3480,7 +3562,7 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
     // tail cut: first input move whose speed differs from v
     double s_cut = -1.;
     for (size_t k = 0; k < path.P.size(); ++k) {
-        const double fk = M[path.P[k]].f / 60.;
+        const double fk = m_run_v_cap > 0. ? std::min(M[path.P[k]].f / 60., m_run_v_cap) : M[path.P[k]].f / 60.;
         if (std::abs(fk - v) > mp.tail_speed_tol * v) { s_cut = path.S[k]; break; }
     }
     double tail_max = -1.;
@@ -3670,6 +3752,7 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
     else if (m_lp.stop.exit_mm > 0. && has_end) put_exit(o, M, run);   // fast_trunc (no END, no pause): no exit either
     if (m_emit_accel != M[run.last].accel_raw) put_accel(o, M[run.last].accel_raw);
     m_lp.stop = stop_base;
+    m_run_v_cap = 0.;
 }
 
 // Stop exit (StopParams): lift exit_hop_mm, then exit_mm forward along the direction of the last moving extrusion of
@@ -3878,10 +3961,12 @@ void PelletScrewLaw::log_stats() const
     SL_LOG_INFO(os.str());
 #ifndef SCREWLAW_STANDALONE
     // the CLI shows only stderr: the summary there too
-    fprintf(stderr, "[SCREWLAW] mode %s: restarts %zu (full %zu, fast_end_trunc %zu, fast_trunc %zu), ends %zu, reverses %zu, "
+    fprintf(stderr, "[SCREWLAW] mode %s: restarts %zu (full %zu, fast_end_trunc %zu, fast_trunc %zu; short runs slowed %zu, "
+                    "%zu at the minimum speed), ends %zu, reverses %zu, "
                     "compensated %zu, first stop %.2f s ASSUMED (first_stop_s %.2f + %.2f s of G-code), time %.1f s, chunks %zu\n",
             ScrewLaw::stage_mode_name(m_mode), m_mode == ScrewLaw::StageMode::Emit ? s.law_restarts : s.runs, s.full,
-            s.fast_end_trunc, s.fast_trunc, m_mode == ScrewLaw::StageMode::Emit ? s.law_ends : s.ends, s.reverses, s.comp_applied,
+            s.fast_end_trunc, s.fast_trunc, s.short_slowed, s.short_at_min,
+            m_mode == ScrewLaw::StageMode::Emit ? s.law_ends : s.ends, s.reverses, s.comp_applied,
             s.first_stop_s, m_lp.mach.first_stop_s, s.first_stop_gcode_s, s.t_total, s.chunks);
     fprintf(stderr, "%s\n", os.str().c_str());
     fflush(stderr);

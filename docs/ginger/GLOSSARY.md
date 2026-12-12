@@ -134,6 +134,20 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   2026-11-10); ~30 mm³ ≈ 0.06 s at `q_max`. Sweepable (`;_ERS_SWEEP
   screw_law_anchor=v`); the law stats count the anchors by formula/knob/cap_A/fG1/eonly.
 
+- **Short runs minimum speed** (`screw_law_short_run_min_speed`, mm/s, default
+  0 = off) — Short-run policy B keeps the slicer speed and cuts the plan: a run
+  shorter than restart + END gets the fast restart and only the start of the
+  END (`fast_end_trunc`), or a cut restart and no END (`fast_trunc`). Restart
+  and END last about a fixed time, so their length scales with the speed: with
+  this set, a run that is not full at the slicer speeds gets a speed cap: the
+  highest whole mm/s whose plan is full (same deficits, restart and END design
+  as the emission), never below the minimum; at the minimum the plan is cut as
+  before. The cap only lowers: the moves faster than the cap are rewritten at it
+  (`;_ERS_SLOW`), the ones the slicer already prints slower (bridges, overhangs,
+  layer-time slowdown) keep their speed, so no move goes below the minimum
+  unless the slicer asked for less (`PelletScrewLaw::short_run_cap`, EMIT
+  only). The stats count the runs slowed and those at the minimum.
+
 - **What the law takes over** (takeover, 2026-10-30) — With the law on,
   `PelletScrewLaw::takeover()` forces in `Print::apply`, before any diff (so
   objects and regions too), the settings the law replaces: retraction length

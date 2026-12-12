@@ -100,6 +100,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "screw_law_restart_scale",
         "screw_law_coast_scale",
         "screw_law_anchor",
+        "screw_law_short_run_min_speed",
         "screw_law_parameters",
         "default_acceleration",
         "deretraction_speed",

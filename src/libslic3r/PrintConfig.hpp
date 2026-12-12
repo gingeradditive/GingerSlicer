@@ -1382,6 +1382,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloats,             screw_law_restart_scale))
     ((ConfigOptionFloats,             screw_law_coast_scale))
     ((ConfigOptionFloats,             screw_law_anchor))
+    ((ConfigOptionFloats,             screw_law_short_run_min_speed))
     ((ConfigOptionStrings,            screw_law_parameters))
     ((ConfigOptionBool,               spiral_mode))
     ((ConfigOptionBool,               spiral_mode_smooth))

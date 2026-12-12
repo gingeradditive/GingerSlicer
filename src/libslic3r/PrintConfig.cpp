@@ -5000,6 +5000,16 @@ void PrintConfigDef::init_fff_params()
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionFloats { 0. });
 
+    def = this->add("screw_law_short_run_min_speed", coFloats);
+    def->label = L("Short runs minimum speed");
+    def->tooltip = L("A run between two stops too short for the whole restart and the whole end of the screw is printed "
+                     "slower, at the highest speed where both fit, but never below this speed (0 = off: short runs keep the "
+                     "slicer speed and the law cuts their end short).");
+    def->sidetext = "mm/s";
+    def->min = 0.;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionFloats { 0. });
+
     def = this->add("screw_law_parameters", coStrings);
     def->label = L("Screw characterization");
     def->tooltip = L("Characterization of the screw, the nozzle and the material (JSON: machine, model, coef, knobs, stop, "
