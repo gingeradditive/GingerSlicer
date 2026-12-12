@@ -895,6 +895,9 @@ data race, ~1 slice in 7 different on the sedile (top surface at L531-533). Now:
 of `Layer::make_fills`, before the parallel fill, and none in the fillers; `single_path_splice_start_object`
 (PrintObject::infill) clears the sets per object and switches the hysteresis on only when the layers are filled
 in sequence (with parallel layers there is no "layer below" yet: the rule without one applies, far from corners).
+The hysteresis is switched off again when `PrintObject::infill` leaves the fill, also when the fill throws
+(slicing cancelled): the next slice's bridge-over-infill anchoring pass runs the same fillers on many layers at
+once before that point, and must splice without the links of the last layer filled.
 The split candidates of the concentric top fuse twice: their links are captured apart
 (`single_path_splice_capture_links`, thread-local) and only the kept candidate's are recorded.
 

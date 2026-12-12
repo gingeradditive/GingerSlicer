@@ -1874,6 +1874,10 @@ void PrintObject::infill()
             sequential_fill = false;
         // isteresi dei raccordi della fusione: si riparte da zero a ogni oggetto, e solo coi layer in fila
         single_path_splice_start_object(sequential_fill);
+        // ...e dopo l'infill (supporti, stiratura) nessuna isteresi, anche se il riempimento si interrompe
+        // (annullato): bridge_over_infill dello slicing successivo usa gli stessi filler prima di questo punto
+        // e leggerebbe i raccordi dell'ultimo layer riempito qui
+        struct SpliceLinksOff { ~SpliceLinksOff() { single_path_splice_start_object(false); } } splice_links_off;
         const auto sp_fill_t0 = std::chrono::steady_clock::now();
         BOOST_LOG_TRIVIAL(debug) << (sequential_fill ? "Filling layers sequentially (single path) - start"
                                                      : "Filling layers in parallel - start");
@@ -1894,8 +1898,6 @@ void PrintObject::infill()
             }
         );
         FillLightning::g_ginger_in_fill_stage = false;
-        // dopo l'infill (supporti, stiratura) nessuna isteresi: non restano i raccordi dell'ultimo layer di quest'oggetto
-        single_path_splice_start_object(false);
         m_print->throw_if_canceled();
         determinism_probe(this, "11 make_fills");
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - end";
