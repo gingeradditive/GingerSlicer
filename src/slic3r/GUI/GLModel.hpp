@@ -15,6 +15,7 @@ class TriangleMesh;
 class Polygon;
 using Polygons = std::vector<Polygon, PointsAllocator<Polygon>>;
 class BuildVolume;
+class GLShaderProgram;
 
 namespace GUI {
 
@@ -176,8 +177,9 @@ namespace GUI {
         const ColorRGBA& get_color() const { return m_render_data.geometry.color; }
 
         void reset();
-        void render();
-        void render(const std::pair<size_t, size_t>& range);
+        // shader: the program in use; nullptr = ask GUI_App (there is none on the command line)
+        void render(GLShaderProgram* shader = nullptr);
+        void render(const std::pair<size_t, size_t>& range, GLShaderProgram* shader = nullptr);
         void render_instanced(unsigned int instances_vbo, unsigned int instances_count);
 
         bool is_initialized() const { return vertices_count() > 0 && indices_count() > 0; }

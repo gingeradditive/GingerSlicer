@@ -55,7 +55,8 @@ void Camera::select_next_type()
 
 void Camera::auto_type(EType preferred_type)
 {
-    if (!wxGetApp().app_config->get_bool("auto_perspective")) return;
+    // Command line (thumbnails): no GUI_App, no app_config. Keep the type the caller set.
+    if (wxTheApp == nullptr || !wxGetApp().app_config->get_bool("auto_perspective")) return;
     if (preferred_type == EType::Perspective) {
         if (!m_prevent_auto_type) {
             set_type(preferred_type);
