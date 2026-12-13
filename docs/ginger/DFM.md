@@ -836,7 +836,7 @@ schedule driver — massive short parts cool layer-bound, thin tall parts print 
 | `GINGER_RIBS_DEBUG=1` | `[RIBSTAT]` per layer + emission drops | wall rib planning census |
 | `GINGER_FUSION_DEBUG=1` | `[FUSION]` per island and per object | wall/lightning fusion census (roots, gorges, pruned branches, dropped roots, extra loops) |
 | `GINGER_FUSION_PROFILE=1` | `[FUSION-PROF]` per object | fusion cost per stage (CPU, summed over threads) against the wall clock |
-| `GINGER_FUSION_PRUNE_W=<n>` / `_NOCARVE=1` / `_NOREPLACE=1` | — | fusion bisection: R3 threshold in wall spacings (default 0), skip the gorge carve, skip the loop replacement |
+| `GINGER_FUSION_PRUNE_W=<n>` / `GINGER_FUSION_NOCARVE=1` / `GINGER_FUSION_NOREPLACE=1` | — | fusion bisection: R3 threshold in wall spacings (default 0), skip the gorge carve, skip the loop replacement |
 | `GINGER_FUSION_RES_W=<n>` | — | scales the fused rings' simplification tolerance (default 1 = `resolution` clamped to spacing/500; 0 = no simplification) |
 | `GINGER_DETERMINISM_PROBE=1` | `[DET]` per step, per object | why two identical slices differ: hashes slices/perimeters/fill surfaces/rib plan/fills after every pipeline step, ordered **and** commutative, so a permutation is told apart from a geometric change. Slice twice, diff the streams, first differing line names the step |
 | `GINGER_SPCUT_Z=<z>` | per-hole detail near one z | racetrack cut inspection |
@@ -852,6 +852,20 @@ schedule driver — massive short parts cool layer-bound, thin tall parts print 
 | Headless slice | `Ginger-Slicer.exe --slice <plate> --outputdir <dir> project.3mf` | verify slicing changes without GUI (3MF must embed settings) |
 | `GINGER_SP_PROFILE=1` | `[SPSTAGE]` `[RIBPROF]` `[PEPROF]` | the rest of the pipeline: per-stage times taken on the determinism-probe checkpoints (they already sit between the steps of `prepare_infill`), the rib planner broken down (gather, plan, `link_allowed`, `can_found`, buttress, carve, plus how many containment tests the per-island memo served) and the pressure equalizer (parse, sweep events, pellet segment scan, adjust, output) |
 | `GINGER_SP_HYST=1` | `[SPRING]` | ring scan, one block per merge: rings, candidates, band, corners per ring, links of the layer below, then the first six candidates ACTUALLY tried (class, value, distance, midpoint) and the `SCELTO` line. `sp_lab/link_drift.py` reads it to check that the links stay in a column between layers (stool: 828/828 = 100 %) |
+| `GINGER_DEMOTE_DEBUG=1` | `GINGER_DEMOTE` per layer (stdout) | internal solid demotion: internal solid ExPolygons, how many are wider than the threshold, how many touch the top, how many are demoted, and a width histogram in beads (<= 0.5, 1, 1.5, 2, 3, more) |
+| `GINGER_TOPMERGE_DEBUG=1` | `GINGER_TOPMERGE` per layer | top / solid grouping: fills with the top role and their ExPolygon count before -> after the union. One fill = top and solid are grouped; an unchanged count = the regions do not touch |
+| `GINGER_TOPSPLICE_DEBUG=1` / `GINGER_TOPSPLICE_ENDS=1` | `[TOPSPLICE]` / `[TOPENDS]` | concentric top splice: rings in -> out, closed and open / the ends of the open input beads (pairs that coincide are one bead broken at a branch point) |
+| `GINGER_TOPSPLICE_LINK=<pitches>` | — | concentric top splice: link ceiling in ring pitches (default 1.5; above 3 changes nothing, the splice caps a ring-ring link at 3 staggers) |
+| `GINGER_LN_GENDBG=<layer_id>` | `[LNGEN]` | Lightning generator, one layer: per tree, the branches longer than 20 mm after propagation from the layer above, after the new trees and after the root reconnection |
+| `GINGER_GRID_TRANSPOSE=1` | — | A/B, grid only: turns the odd-layer transpose back on (off by default: it left the inner rail of a pair without support every other layer) |
+| `GINGER_GRID_INTERLOCK=1` | — | A/B, grid only: interlocks the nodes on odd layers (`grid_interlock_nodes`) |
+| `GINGER_SP_FRAG=1` | `[SPFRAG]` | chords entering the connector: count, the six shortest and the longest |
+| `GINGER_SP_TRAIL=<z>` | `[SPTRAIL]` | every side walked by the connector on the layer at that z (intermediate pass included) with the points it added |
+| `GINGER_SP_RANK=<mode>` | — | order of the connector selection criteria: 0 (default) pieces, blocked, defects, hysteresis, mouth; 1 pieces, defects, hysteresis, blocked, mouth; 2 hysteresis first; 3 pieces, hysteresis, blocked, defects, mouth; 4-6 also weigh the new bead over air |
+| `GINGER_SP_PREVFIRST=1` | — | A/B: in the 4-flip quad choice, continuity with the layer below comes before blocked gaps (accepts a doubled bead to keep the chord in place) |
+| `GINGER_SP_NO_SPLIT=1` / `GINGER_SP_SPLIT_STICKY=1` | — | rule D (split a row whose inner vertex lies within half a bead of the reduced contour): off / with hysteresis (a corner split on the layer below stays split while within 2 eps) |
+| `GINGER_SP_GRAZE_ENDS=1` | — | A/B: old behaviour, a grazing run that reaches the guard of a row end is moved too |
+| `GINGER_VW_DEBUG=1` | `[VWBROKEN]` | every variable-width path whose widths do not match its points (it is printed at the nominal width) |
 | `--sweep "opt:from:to:step"` | per-layer swept G-code | parameter calibration prints |
 
 ### 7.1 Ring-scan cost (2026-09-08)

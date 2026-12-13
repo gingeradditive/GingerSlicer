@@ -6009,8 +6009,8 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             // pezzi aperti da 7-11 mm) stavano PRIMA del walk nella collezione e partivano per prime:
             // il layer cominciava da loro (237 mm di travel) e il walk non era piu' "is_last", quindi
             // niente seam libera. In single path: prima gli anelli chiusi (il walk con i rib), poi i
-            // pezzi aperti, dal piu' vicino alla testa. TODO: sospendere il walk per stamparli
-            // quando ci passa vicino, come per l'infill.
+            // pezzi aperti: quelli con un capo entro la portata del walk sono suoi contatti (stampati
+            // passandoci accanto, come per l'infill), gli altri dopo il walk, dal piu' vicino alla testa.
             std::vector<const ExtrusionEntity*> emit_order;
             std::vector<const ExtrusionEntity*> open_pieces;
             for (const ExtrusionEntity *pe : *perimeters) {
@@ -9001,7 +9001,7 @@ bool GCode::needs_retraction(const Polyline &travel, ExtrusionRole role, LiftTyp
 
     // Ginger ("deve fare la retrazione se no cola in giro"): col pellet il supporto RETRAE come tutto il
     // resto (regola generale, retraction_minimum_travel). Upstream saltava la retrazione per i travel dentro un'isola di
-    // support e dentro le aree base dei tree interni (col suo FIXME sull'oozing): tolto. Sul percorso rimandato di
+    // support e dentro le aree base dei tree interni (con una nota upstream sull'oozing): tolto. Sul percorso rimandato di
     // Minimum travels non scattava comunque.
     //BBS: need retract when long moving to print perimeter to avoid dropping of material
     if (!is_perimeter(role) && m_config.reduce_infill_retraction && m_layer != nullptr &&
