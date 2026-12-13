@@ -41,6 +41,7 @@ class GCode;
 namespace { struct Item; }
 struct PrintInstance;
 class ConstPrintObjectPtrsAdaptor;
+class PelletScrewLaw;
 
 class OozePrevention {
 public:
@@ -589,6 +590,8 @@ private:
 
     std::unique_ptr<CoolingBuffer>      m_cooling_buffer;
     std::unique_ptr<SpiralVase>         m_spiral_vase;
+    // Ginger: pellet screw law of a sequential (by object) export, one for all the objects (owned by _do_export)
+    PelletScrewLaw                     *m_screw_law_seq = nullptr;
 
     std::unique_ptr<PressureEqualizer>  m_pressure_equalizer;
     

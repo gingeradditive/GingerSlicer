@@ -350,6 +350,9 @@ struct Run {
     double v_start = 0., A_start = 0., v_end = 0., A_end = 0.;   // first / last mm: v = commanded F, A = E / L
     int    layer = 0;
     bool   arc = false;            // contains G2/G3 -> unsupported
+    // Spiral vase: the run goes on across the chunk boundary without a stop. open_start: it continues the last run of
+    // the previous chunk (no restart); open_end: it continues in the next chunk (no END, no pause, no exit).
+    bool   open_start = false, open_end = false;
 };
 
 } // namespace ScrewLaw
@@ -376,6 +379,7 @@ public:
         size_t gap_eonly = 0;          // E-only moves with E > 0 between two runs (e.g. retract_restart_extra): a second injection
         size_t user_pauses = 0;        // print pauses / filament changes seen (timed as machine.pause_assumed_s)
         size_t chunk_splits = 0;       // run apparently continuing across a chunk boundary (no stop): split there
+        size_t chunk_joins = 0;        // run continuing across a chunk boundary announced by the caller (spiral vase): kept open
         size_t full = 0, fast_end_trunc = 0, fast_trunc = 0;   // short-run policy B outcomes (planned, not emitted)
         size_t short_slowed = 0, short_at_min = 0;             // runs slowed down by short_run_min_v (of which at the minimum)
         size_t unsupported_runs = 0;   // runs with arcs
@@ -435,7 +439,11 @@ public:
 
     // One layer of G-code from the CoolingBuffer: with the law (Emit), rebuilt identical (Dry) or with
     // ";_ERS_LAW" comment lines only (Annotate). Emit throws Slic3r::RuntimeError on a guardrail.
-    std::string process_layer(std::string &&gcode);
+    // run_continues: the next chunk goes on with the last run of this one without a stop (a spiral vase layer that is not
+    // the last of its object): that run is left open (no END here, no restart there) instead of being split.
+    std::string process_layer(std::string &&gcode, bool run_continues = false);
+    // Sequential (by object) printing: the next chunks are the first layers of another object (layer count from 1 again).
+    void        begin_object();
     void        log_stats() const;
     // End of the print (harness only, the output does not depend on it): times / integrates the carried tail.
     void        finish();
@@ -545,6 +553,8 @@ private:
     double m_prev_run_end_t = 0.;              // end time of the last extrusion of the previous run
     // gap after the last extrusion, carried over the chunk boundary (chunk_splits)
     bool   m_gap_open = false, m_gap_stop = false;
+    bool   m_run_continues = false;            // process_layer(run_continues) of the chunk being processed
+    bool   m_run_open = false;                 // the last run of the previous chunk was left open (spiral vase)
     double m_gap_xy = 0.;
     // END design cache: (v, A, k_c) -> segments (design_end from the steady state only depends on these)
     std::map<std::tuple<double, double, double>, std::pair<double, std::vector<ScrewLaw::Segment>>> m_end_cache;

@@ -159,8 +159,8 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   `filament_*` overrides included. Every change is listed in the G-code header
   (`; screw_law_takeover: key old -> new`); the UI greys the same keys and the
   scarf / wipe-on-loops code also checks the law (object / part overrides).
-  `Print::validate` keeps only the structural errors: by-object printing, spiral
-  vase, more than one filament, prime tower, arc fitting, absolute E.
+  `Print::validate` keeps only the structural errors: more than one filament,
+  prime tower, arc fitting, absolute E.
   `GCode::needs_retraction` lifts (Normal lift) at every travel ≥
   `stop_travel_mm` and `retract()` ignores `retract_lift_enforce`. Print pauses
   / filament changes (`;PAUSE_PRINT`, M600, PAUSE…) are timed as
@@ -169,6 +169,28 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   generator declares runs / stops with tags and emits the stop sequence, the
   CoolingBuffer includes the law's stop cost in the layer time, the stage only
   reshapes E / F after the cooling.
+
+- **Law with spiral vase and By object** — The stage works on the CoolingBuffer
+  chunks (one per layer) and closes every run at the chunk end. A spiral vase
+  goes on from one layer to the next without a stop, so `GCode::process_layers`
+  tells the stage which chunks go on in the next one
+  (`process_layer(gcode, run_continues)`: a spiral layer that is not the last of
+  its object). The last run of such a chunk is left open (`Run::open_end`: no
+  END, pause or exit) and the first run of the next chunk continues it
+  (`Run::open_start`: no restart); the layers inside are copied as they are. The
+  spiral is then one run: restart on the first spiral layer, END on the last one
+  (cut to that layer if longer), `chunk_joins` in the law stats. A stop after an
+  open run (its END already lost) is an export error. The solid bottom layers keep
+  their runs and stops. A Z move below 5 µm (the spiral layer change rewrites Z to
+  the height the head is already at) is not a stop. The restart and the END are
+  designed on the first / last mm of the run, i.e. on the spiral flow ramps
+  (`spiral_starting_flow_ratio`, `spiral_finishing_flow_ratio`).
+  By object: one stage for the whole export (`GCode::m_screw_law_seq`), so the
+  screw state carries over from one object to the next. The moves between two
+  objects (lift to the highest layer, travel, `printing_by_object_gcode`) go
+  through it too: they are the stop between the END of one object and the restart
+  of the next. `begin_object()` restarts the layer count (first-layer END knob,
+  screw reverse from layer 2).
 
 - **Stop exit stays lifted** (2026-10-30) — After `;_ERS_EXIT hop/forward` the
   head stays at the exit height over the input moves of the gap until the slicer

@@ -1189,10 +1189,6 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
         auto law = [](const std::string &msg, const std::string &opt_key) {
             return StringObjectException{ std::string(L("Pellet screw law")) + ": " + msg, nullptr, opt_key };
         };
-        if (m_config.print_sequence == PrintSequence::ByObject)
-            return law(L("print sequence \"By object\" is not supported, use \"By layer\"."), "print_sequence");
-        if (m_config.spiral_mode)
-            return law(L("spiral vase mode is not supported (the whole object would be one run with an end on every layer)."), "spiral_mode");
         if (extruders.size() > 1)
             return law(L("only one filament can be used: the law models a single screw."), "");
         if (m_config.enable_prime_tower)

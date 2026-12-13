@@ -2476,6 +2476,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         if (print.config().print_sequence == PrintSequence::ByObject && !has_wipe_tower) {
             size_t finished_objects = 0;
             const PrintObject *prev_object = (*print_object_instance_sequential_active)->print_object;
+            // Pellet screw law (Ginger): one law for all the objects, the screw state carries over from one to the next
+            std::unique_ptr<PelletScrewLaw> screw_law_seq = PelletScrewLaw::create(print.config());
+            m_screw_law_seq = screw_law_seq.get();
             for (; print_object_instance_sequential_active != print_object_instances_ordering.end(); ++ print_object_instance_sequential_active) {
                 const PrintObject &object = *(*print_object_instance_sequential_active)->print_object;
                 if (&object != prev_object || tool_ordering.first_extruder() != final_extruder_id) {
@@ -2499,17 +2502,20 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                     m_enable_cooling_markers = false; // we're not filtering these moves through CoolingBuffer
                     m_avoid_crossing_perimeters.use_external_mp_once();
                     // BBS. change tool before moving to origin point.
+                    // Ginger: with the screw law these moves go through it too (the stop between the objects, its position)
+                    std::string to_next;
                     if (m_writer.need_toolchange(initial_extruder_id)) {
                         const PrintObjectConfig& object_config = object.config();
                         coordf_t initial_layer_print_height = print.config().initial_layer_print_height.value;
-                        file.write(this->set_extruder(initial_extruder_id, initial_layer_print_height, true));
+                        to_next += this->set_extruder(initial_extruder_id, initial_layer_print_height, true);
                         prime_extruder = true;
                     }
                     else {
-                        file.write(this->retract());
+                        to_next += this->retract();
                     }
-                    file.write(m_writer.travel_to_z(m_max_layer_z));
-                    file.write(this->travel_to(Point(0, 0), erNone, "move to origin position for next object"));
+                    to_next += m_writer.travel_to_z(m_max_layer_z);
+                    to_next += this->travel_to(Point(0, 0), erNone, "move to origin position for next object");
+                    file.write(m_screw_law_seq != nullptr ? m_screw_law_seq->process_layer(std::move(to_next)) : to_next);
                     m_enable_cooling_markers = true;
                     // Disable motion planner when traveling to first object point.
                     m_avoid_crossing_perimeters.disable_once();
@@ -2521,7 +2527,10 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                     // Set first layer bed and extruder temperatures, don't wait for it to reach the temperature.
                     this->_print_first_layer_bed_temperature(file, print, printing_by_object_gcode, initial_extruder_id, false);
                     this->_print_first_layer_extruder_temperatures(file, print, printing_by_object_gcode, initial_extruder_id, false);
-                    file.writeln(printing_by_object_gcode);
+                    if (m_screw_law_seq != nullptr)
+                        file.write(m_screw_law_seq->process_layer(printing_by_object_gcode + "\n"));
+                    else
+                        file.writeln(printing_by_object_gcode);
                 }
                 // Reset the cooling buffer internal state (the current position, feed rate, accelerations).
                 m_cooling_buffer->reset(this->writer().get_position());
@@ -2529,6 +2538,8 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                 // Process all layers of a single object instance (sequential mode) with a parallel pipeline:
                 // Generate G-code, run the filters (vase mode, cooling buffer), run the G-code analyser
                 // and export G-code into file.
+                if (m_screw_law_seq != nullptr)
+                    m_screw_law_seq->begin_object();
                 this->process_layers(print, tool_ordering, collect_layers_to_print(object), *print_object_instance_sequential_active - object.instances().data(), file, prime_extruder);
                 ++ finished_objects;
                 // Flag indicating whether the nozzle temperature changes from 1st to 2nd layer were performed.
@@ -2536,6 +2547,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                 m_second_layer_things_done = false;
                 prev_object = &object;
             }
+            if (screw_law_seq != nullptr)
+                screw_law_seq->log_stats();
+            m_screw_law_seq = nullptr;
         } else {
             // Sort layers by Z.
             // All extrusion moves with the same top layer height are extruded uninterrupted.
@@ -2775,13 +2789,14 @@ void GCode::process_layers(
                                        "Print with one filament or disable Filament > Screw law.");
     }
     const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get(), law = screw_law.get()](LayerResult in) -> std::string {
+        [&cooling_buffer = *this->m_cooling_buffer.get(), law = screw_law.get(), &layers_to_print](LayerResult in) -> std::string {
             GCodeSPProfile::Scope sp_prof_cool(GCodeSPProfile::phCooling);
         	if (in.nop_layer_result)
                 return in.gcode;
             std::string out = cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
+            // a spiral vase layer that is not the last goes on in the next layer without a stop: one run for the law
             if (law != nullptr)
-                out = law->process_layer(std::move(out));
+                out = law->process_layer(std::move(out), in.spiral_vase_enable && in.layer_id + 1 < layers_to_print.size());
             return out;
         });
     const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
@@ -2841,11 +2856,6 @@ void GCode::process_layers(
     // BBS
     const bool                               prime_extruder)
 {
-    // Pellet screw law (Ginger), MVP stage: sequential (by object) printing is not supported, stop with an error
-    // instead of exporting G-code with neither the law nor the PressureEqualizer.
-    if (PelletScrewLaw::enabled(print.config()))
-        throw Slic3r::RuntimeError("Pellet screw law: sequential (by object) printing is not supported yet. "
-                                   "Use print sequence \"By layer\" or disable Filament > Screw law.");
     // The pipeline is variable: The vase mode filter is optional.
     size_t layer_to_print_idx = 0;
     const auto generator = tbb::make_filter<void, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
@@ -2889,10 +2899,14 @@ void GCode::process_layers(
             return pressure_equalizer->process_layer(std::move(in));
         });
     const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get()](LayerResult in)->std::string {
+        [&cooling_buffer = *this->m_cooling_buffer.get(), law = m_screw_law_seq, &layers_to_print](LayerResult in)->std::string {
             if (in.nop_layer_result)
                 return in.gcode;
             GCodeSPProfile::Scope sp_prof_cool(GCodeSPProfile::phCooling);
+            // Pellet screw law (Ginger): as in the by-layer pipeline, one law across the objects (_do_export)
+            if (law != nullptr)
+                return law->process_layer(cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush),
+                                          in.spiral_vase_enable && in.layer_id + 1 < layers_to_print.size());
             return cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
         });
     const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,

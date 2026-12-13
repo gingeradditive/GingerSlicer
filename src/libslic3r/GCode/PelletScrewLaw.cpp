@@ -1607,8 +1607,6 @@ std::unique_ptr<PelletScrewLaw> PelletScrewLaw::create(const PrintConfig &config
         auto bad = [&](const std::string &msg) {
             throw Slic3r::RuntimeError("Pellet screw law: " + msg + " (or disable Filament > Screw law).");
         };
-        if (config.spiral_mode.value)
-            bad("spiral vase mode is not supported (one run across the layers would get an END on every layer): disable it");
         if (config.enable_prime_tower.value)
             bad("the prime tower is not supported (single screw): disable it");
         const double z_hop = config.z_hop.values.empty() ? 0. : config.z_hop.get_at(0);
@@ -1878,8 +1876,11 @@ void PelletScrewLaw::parse(const std::string &g)
                 continue;
             }
             ++m_stats.known;
+            // A Z move below Z_STOP_EPS is not a stop (a Z rewritten to the height the head is already at, e.g. the
+            // layer change of a spiral vase layer after a ramp written with 3 decimals): it stays a travel.
+            constexpr double Z_STOP_EPS = 0.005;
             if (e < -1e-9)                                 m.type = MoveType::Retract;
-            else if (std::abs(dz) > 1e-9 && e <= 1e-9)     m.type = MoveType::ZMove;
+            else if (std::abs(dz) > Z_STOP_EPS && e <= 1e-9) m.type = MoveType::ZMove;
             else if (L < 1e-9)                             m.type = MoveType::EOnly;
             else if (e > 1e-9)                           { m.type = MoveType::Extrude; m_pause_in_gap = false; }
             else                                           m.type = MoveType::Travel;
@@ -2063,14 +2064,29 @@ void PelletScrewLaw::find_runs()
         m_runs.push_back(cur);
         in_run = false;
     };
+    // spiral vase: the previous chunk left its last run open; its continuation is the first run of this chunk
+    const bool was_open = m_run_open;
+    bool first_run = true;
+    m_run_open = false;
+    auto broken = [&](size_t i) {   // an open run cannot get its END any more (its chunk is emitted)
+        const std::string what = strfmt("a run left open across the layer change (spiral vase) is followed by a stop at layer %d "
+                                        "(stage line %zu): its END is missing", m_moves[i].layer, m_moves[i].line + 1);
+        if (m_mode == StageMode::Emit) fail("internal: " + what, nullptr);
+        SL_LOG_WARN("[SCREWLAW] " << what);
+    };
     for (size_t i = 0; i < m_moves.size(); ++i) {
         const Move &m = m_moves[i];
         if (m.type == MoveType::Extrude) {
             if (!(in_run && !m_gap_stop)) {
+                const bool joined = first_run && was_open && m_gap_open && !m_gap_stop;
                 if (in_run) close();
+                else if (joined) ++m_stats.chunk_joins;
                 else if (m_gap_open && !m_gap_stop) ++m_stats.chunk_splits;   // previous chunk ended in a run, no stop since
+                if (first_run && was_open && !joined) broken(i);
+                first_run = false;
                 cur = Run();
                 cur.first = i;
+                cur.open_start = joined;
                 in_run = true;
             }
             cur.last = i;
@@ -2105,7 +2121,15 @@ void PelletScrewLaw::find_runs()
         default: break;
         }
     }
-    if (in_run) close();
+    if (in_run) {
+        // no stop after the last extrusion of the chunk and the caller says the next chunk goes on with it: left open
+        cur.open_end = m_run_continues && !m_gap_stop;
+        m_run_open = cur.open_end;
+        close();
+    } else if (first_run && was_open) {   // no extrusion in this chunk: still open unless a stop came
+        if (m_gap_stop) broken(m_moves.empty() ? 0 : m_moves.size() - 1);
+        else m_run_open = true;
+    }
 }
 
 // ------------------------------------------------------------------------------------- C2 model
@@ -2223,7 +2247,9 @@ void PelletScrewLaw::analyse(std::vector<std::pair<size_t, std::string>> *notes)
     double L_fast_cur = 0.;
     for (size_t i = 0; i < m_moves.size(); ++i) {
         const Move &m = m_moves[i];
-        if (r < m_runs.size() && m_runs[r].first == i) {
+        if (r < m_runs.size() && m_runs[r].first == i && m_runs[r].open_start)
+            L_fast_cur = 0.;   // continuation of an open run (spiral vase): no restart
+        else if (r < m_runs.size() && m_runs[r].first == i) {
             // ---------------- restart
             const Run &run = m_runs[r];
             ++m_stats.runs;
@@ -2294,7 +2320,9 @@ void PelletScrewLaw::analyse(std::vector<std::pair<size_t, std::string>> *notes)
         }
         if (!m_model_on && m.plan && (m.type == MoveType::EOnly || m.type == MoveType::Retract)) ++m_stats.pre_first_e;
         if (m_settled[i]) integrate(m, m_st, m_grid);
-        if (r < m_runs.size() && m_runs[r].last == i) {
+        if (r < m_runs.size() && m_runs[r].last == i && m_runs[r].open_end)
+            ++r;   // goes on in the next chunk (spiral vase): no END here
+        else if (r < m_runs.size() && m_runs[r].last == i) {
             // ---------------- end
             const Run &run = m_runs[r];
             ++m_stats.ends;
@@ -3515,6 +3543,10 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
     for (size_t i = run.first; i <= run.last; ++i)
         if (M[i].type == MoveType::Extrude) { path.P.push_back(i); path.S.push_back(path.S.back() + M[i].L); }
     const double L = path.S.back();
+    // Spiral vase: a run left open across the layer changes (Run::open_start / open_end). A layer inside it is laid as it
+    // is; the layer that starts it gets the restart only, the layer that ends it the END only (cut to the layer if longer).
+    if (run.open_start && run.open_end) { lay_plain(o, path, L); return; }
+    const bool restart = !run.open_start;
     // ---- model state at the restart: everything emitted so far timed; the unsettled tail provisional
     time_piece();
     ModelState st = m_st;
@@ -3525,9 +3557,9 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
         integrate(c.m, st, gr);
         if (c.m.run_end) t_prev_end = c.m.t1;
     }
-    ++m_stats.runs;
-    const bool first = !m_model_on;
-    double t_stop;
+    if (restart) ++m_stats.runs;
+    const bool first = restart && !m_model_on;
+    double t_stop = 0.;
     if (first) {
         const double t_gc = t_r - m_t_origin;
         t_stop = mp.first_stop_s + t_gc;
@@ -3541,13 +3573,13 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
                        "machine.first_stop_s %.2f s (START macro: heating, purge, parking) + %.2f s of G-code before the first "
                        "extrusion (from the %s)", t_stop, Q, mp.first_stop_s, t_gc,
                        m_origin_seen ? "last START_PRINT / *PURGE* line" : "stage start"));
-    } else {
+    } else if (restart) {
         t_stop = t_r - t_prev_end;
         ++m_stats.stops;
     }
     // ---- plan (a short run is first slowed down, Knobs::short_run_min_v: every speed of the run capped at m_run_v_cap)
-    const double comp = m_pending_comp;
-    m_run_v_cap = short_run_cap(v, A, v_e, A_e, L, st, comp, run.layer >= 2);
+    const double comp = restart ? m_pending_comp : 0.;
+    m_run_v_cap = restart && !run.open_end ? short_run_cap(v, A, v_e, A_e, L, st, comp, run.layer >= 2) : 0.;
     if (m_run_v_cap > 0.) { v = std::min(v, m_run_v_cap); v_e = std::min(v_e, m_run_v_cap); }
     double G1 = 0., D2 = 0.;
     ScrewLaw::deficits(m_lp.model, eta * A * v, st, G1, D2);
@@ -3558,7 +3590,13 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
     const double k_e = m_lp.knobs.k_e(v_e, A_e, eta, wall);
     double L_end0 = 0.;
     const std::vector<Segment> &end_full = end_design(v_e, A_e, k_e, L_end0);
-    PlannedRun pr = ScrewLaw::plan_run(v, A, L, G1c, D2, m_lp, wall, &end_full);
+    PlannedRun pr = ScrewLaw::plan_run(v, A, run.open_end ? std::max(L, 1e9) : L, G1c, D2, m_lp, wall, &end_full);
+    if (run.open_end) { pr.end.clear(); pr.L_end = 0.; }   // the END comes where the run ends, in a later chunk
+    if (!restart) {                                       // END only: the restart was laid where the run started
+        pr.restart.clear(); pr.L_fast = 0.; pr.plan = RunPlan::Full;
+        pr.end = end_full; pr.L_end = L_end0;
+        if (pr.L_end > L) { pr.end = ScrewLaw::truncate(end_full, L, mp.l_stand); pr.L_end = seg_length(pr.end); pr.plan = RunPlan::FastEndTrunc; }
+    }
     // tail cut: first input move whose speed differs from v
     double s_cut = -1.;
     for (size_t k = 0; k < path.P.size(); ++k) {
@@ -3566,7 +3604,7 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
         if (std::abs(fk - v) > mp.tail_speed_tol * v) { s_cut = path.S[k]; break; }
     }
     double tail_max = -1.;
-    if (pr.plan == RunPlan::Full) {
+    if (pr.plan == RunPlan::Full && restart) {
         double tmax = L - pr.L_end;
         if (s_cut >= 0. && s_cut < tmax) {
             tmax = s_cut;
@@ -3593,7 +3631,7 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
                         pr.L_end, L) + loc(), &run);
         tail_max = tmax;
     }
-    switch (pr.plan) {
+    if (restart) switch (pr.plan) {
     case RunPlan::Full:         ++m_stats.full; break;
     case RunPlan::FastEndTrunc: ++m_stats.fast_end_trunc; break;
     case RunPlan::FastTrunc:    ++m_stats.fast_trunc; break;
@@ -3621,13 +3659,14 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
     path.cuts[0] = path.snap(L_R_mov);
     path.cuts[1] = path.snap(s_E);
     // ---- restart header + block
-    {
+    if (restart) {
         std::string s = strfmt(";_ERS_LAW restart v=%.17g A=%.17g t_stop=%.4f G1=%.17g D2=%.17g V=%.6f V2=%.6f comp=%.17g G1c=%.17g "
                                "f=%.17g L_run=%.17g plan=%s L_fast=%.17g L_end=%.17g tail_max=%.17g tail_cut=%.17g v_end=%.17g "
                                "A_end=%.17g k_e=%.17g wall=%d layer=%d z=%.4f x=%.4f y=%.4f",
                                v, A, t_stop, G1, D2, st.V, st.V2, comp, G1c, prm.f, L, run_plan_name(pr.plan), pr.L_fast, pr.L_end,
                                tail_max, s_cut, v_e, A_e, k_e, wall ? 1 : 0, run.layer, m0.p0[2], m0.p0[0], m0.p0[1]);
         if (first) s += " first_stop=assumed";
+        if (run.open_end) s += " open_end=1";
         if (m_lp.coef.general) {   // law_general: the anchor laid and its bound, the creep cross-section, the fit_total step-down
             const RestartInfo &ri = pr.rinfo;
             s += strfmt(" x_s=%.17g x_s_by=%s e_c=%.17g fit=%d", ri.x_s, ri.x_s_by, ri.e_c, ri.fit ? 1 : 0);
@@ -3640,8 +3679,10 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
         if (m_dump) log_line(s.substr(1));
         o.put(s);
     }
-    ++m_stats.law_restarts;
-    lay_block(o, path, R, A, true, 0., std::max(0., (En.empty() ? L : s_E) - mp.l_stand));
+    if (restart) {
+        ++m_stats.law_restarts;
+        lay_block(o, path, R, A, true, 0., std::max(0., (En.empty() ? L : s_E) - mp.l_stand));
+    }
     if (m_emit_accel != path.cur().accel_raw) put_accel(o, path.cur().accel_raw);
     // ---- middle (input E/mm) and END
     const bool has_end = !En.empty();
@@ -3675,6 +3716,7 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
     if (has_end) {
         std::string s = strfmt(";_ERS_LAW end v=%.17g A=%.17g k_e=%.17g wall=%d plan=%s L_avail=%.17g L_end=%.17g layer=%d",
                                v_e, A_e, k_e, wall ? 1 : 0, run_plan_name(pr.plan), L - pr.L_fast, pr.L_end, run.layer);
+        if (run.open_start) s += " open_start=1";
         if (m_lp.coef.general) {   // law_general: the coast floor used and why the (full) END coast stopped
             const char *why = ScrewLaw::end_stop_reason(end_full, v_e, m_lp);
             s += strfmt(" v_floor=%.17g coast_stop=%s", ScrewLaw::v_floor_eff(v_e, m_lp), why);
@@ -3688,7 +3730,7 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
         lay_block(o, path, En_l, A_e, false, s_nom_E);
     }
     lay_plain(o, path, L);   // nothing left normally (rounding)
-    if (!m_piece.empty()) m_piece.back().run_end = true;
+    if (!run.open_end && !m_piece.empty()) m_piece.back().run_end = true;
     // ---- pause (+ screw reverse on layers >= 2) (+ strappo press at its end); stop of the run's object (object_overrides)
     const StopParams stop_base = m_lp.stop;
     if (M[run.last].obj >= 0 && !m_lp.stop_by_object.empty()) {
@@ -3879,9 +3921,16 @@ void PelletScrewLaw::finish()
     m_carry.clear();
 }
 
-std::string PelletScrewLaw::process_layer(std::string &&gcode)
+void PelletScrewLaw::begin_object()
+{
+    m_layer = 0;
+    m_layer_z = -1e9;
+}
+
+std::string PelletScrewLaw::process_layer(std::string &&gcode, bool run_continues)
 {
     ++m_stats.chunks;
+    m_run_continues = run_continues;
     if (gcode.empty()) return std::move(gcode);
     if (m_mode == ScrewLaw::StageMode::Emit) return emit_chunk(gcode);
     if (m_passthrough) { m_line_base += size_t(std::count(gcode.begin(), gcode.end(), '\n')) + (gcode.back() != '\n'); return std::move(gcode); }
@@ -3930,7 +3979,7 @@ void PelletScrewLaw::log_stats() const
     for (int k = 0; k < 8; ++k) os << " " << ScrewLaw::move_type_name(ScrewLaw::MoveType(k)) << "=" << s.moves[k];
     os << " | time " << strfmt("%.1f", s.t_total) << " s"
        << " | runs: restarts=" << s.runs << " ends=" << s.ends << " stops=" << s.stops << " (travel " << s.stop_travel
-       << ", z " << s.stop_z << ", dwell " << s.stop_dwell << ", retract " << s.stop_retract << ") chunk_splits=" << s.chunk_splits
+       << ", z " << s.stop_z << ", dwell " << s.stop_dwell << ", retract " << s.stop_retract << ") chunk_splits=" << s.chunk_splits << " chunk_joins=" << s.chunk_joins
        << " | plans" << (m_mode == ScrewLaw::StageMode::Emit ? "" : " (not emitted)") << ": full=" << s.full
        << " fast_end_trunc=" << s.fast_end_trunc << " fast_trunc=" << s.fast_trunc
        << " bad=" << s.bad_runs << " | guardrails" << (m_mode == ScrewLaw::StageMode::Emit ? "" : " (report only)")
