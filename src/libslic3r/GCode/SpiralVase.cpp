@@ -84,14 +84,25 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
     float total_layer_length = 0;
     float layer_height = 0;
     float z = 0.f;
+    // Ginger: XY distance from where the previous layer ended to the start of the first extrusion,
+    // and the layer Z at that point (used on the first spiral layer, see keep_travel below).
+    float first_travel_dist = 0.f;
+    float first_extrusion_z = 0.f;
     
     {
         //FIXME Performance warning: This copies the GCodeConfig of the reader.
         GCodeReader r = m_reader;  // clone
         bool set_z = false;
-        r.parse_buffer(gcode, [&total_layer_length, &layer_height, &z, &set_z]
+        bool first_found = false;
+        const float start_x = r.x(), start_y = r.y();
+        r.parse_buffer(gcode, [&total_layer_length, &layer_height, &z, &set_z, &first_found, start_x, start_y, &first_travel_dist, &first_extrusion_z]
             (GCodeReader &reader, const GCodeReader::GCodeLine &line) {
             if (line.cmd_is("G1")) {
+                if (! first_found && line.extruding(reader) && line.dist_XY(reader) > 0) {
+                    first_found       = true;
+                    first_travel_dist = std::hypot(reader.x() - start_x, reader.y() - start_y);
+                    first_extrusion_z = reader.z();
+                }
                 if (line.extruding(reader)) {
                     total_layer_length += line.dist_XY(reader);
                 } else if (line.has(Z)) {
@@ -125,10 +136,29 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
     float starting_flowrate  = float(m_config.spiral_starting_flow_ratio.value);
     float finishing_flowrate = float(m_config.spiral_finishing_flow_ratio.value);
 
+    // Ginger: the travel moves are dropped below so that each spiral layer blends into the previous one. On the
+    // first spiral layer the previous layer is the last bottom layer, which may end far from the wall (an
+    // Archimedean or concentric bottom started at the wall ends at the centre): dropping the travel there turns
+    // it into an extrusion across the bottom. When that distance is beyond the XY smoothing distance, keep the
+    // moves before the first extrusion (retract, lift, travel, unlift, deretract) as they were generated; a lift
+    // keeps its height above the layer Z, the rest is flattened to the spiral start Z as usual.
+    bool keep_travel = m_transition_layer && first_travel_dist > std::max(max_xy_dist_for_smoothing, float(EPSILON));
+    bool printing    = false;
+
     float len = 0.f;
     SpiralVase::SpiralPoint last_point = previous_layer != NULL && previous_layer->size() >0? previous_layer->at(previous_layer->size()-1): SpiralVase::SpiralPoint(0,0);
-    m_reader.parse_buffer(gcode, [&new_gcode, &z, total_layer_length, layer_height, transition_in, &len, &current_layer, &previous_layer, &transition_gcode, transition_out, smooth_spiral, &max_xy_dist_for_smoothing, &last_point, starting_flowrate, finishing_flowrate]
+    m_reader.parse_buffer(gcode, [&new_gcode, &z, total_layer_length, layer_height, transition_in, &len, &current_layer, &previous_layer, &transition_gcode, transition_out, smooth_spiral, &max_xy_dist_for_smoothing, &last_point, starting_flowrate, finishing_flowrate, keep_travel, &printing, first_extrusion_z]
         (GCodeReader &reader, GCodeReader::GCodeLine line) {
+        if (line.cmd_is("G1") && keep_travel && ! printing) {
+            if (line.extruding(reader) && line.dist_XY(reader) > 0) {
+                printing = true;
+            } else {
+                if (line.has_z())
+                    line.set(Z, z + std::max(0.f, line.new_Z(reader) - first_extrusion_z));
+                new_gcode += line.raw() + '\n';
+                return;
+            }
+        }
         if (line.cmd_is("G1")) {
             // Orca: Filter out retractions at layer change
             if (line.retracting(reader) || (line.extruding(reader) && line.dist_XY(reader) < EPSILON)) return;

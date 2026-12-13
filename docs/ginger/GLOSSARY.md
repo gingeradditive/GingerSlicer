@@ -494,6 +494,12 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   the same point: on that saucer the second layer's travel grows from 1207 to 1641 mm (layer change
   included). What goes is the start at the centre: the wall → surface hop drops to 1-2 mm and the
   smallest rings are laid last.
+  In spiral vase mode the last bottom layer therefore ends at the centre, and the spiral post-processor
+  drops the travel moves of spiral layers so each layer blends into the one below. On the first spiral
+  layer that would turn the centre → wall travel into an extrusion across the bottom (101 mm on a
+  200 mm saucer), so `SpiralVase::process_layer` keeps the moves before the first extrusion of that
+  layer (retract, lift, travel, deretract) when the nozzle is farther from the start of the wall than
+  the spiral XY smoothing distance; later spiral layers still drop their travel.
 
 - **Connect brim / Brim minimum length** (`brim_connect`, `brim_min_length`, Others › Brim, both off
   by default) — The brim is a set of closed rings, one per offset of the brim area (`makeBrimInfill`,
