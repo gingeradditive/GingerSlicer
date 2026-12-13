@@ -1039,6 +1039,70 @@ static void load_downward_settings_list_from_config(std::string config_file, std
     }
 }
 
+// Ginger: --load-settings / --load-filaments take a preset file that may only hold its differences from the
+// preset named in "inherits" (every vendor leaf profile, and every user preset). Resolve that chain the way the
+// GUI does (PresetBundle::load_vendor_configs_from_json / parse_subfile): the parent is looked up by name in the
+// vendor profile index (machine_list / process_list / filament_list), loaded recursively, and the file is applied
+// on top. Returns false with an error message when a parent can not be found or loaded.
+static bool load_inherited_config(const std::string& config_type, const std::string& parent_name, ForwardCompatibilitySubstitutionRule rule,
+                                  DynamicPrintConfig& parent_config, std::string& parent_filament_id, std::string& error, int depth = 0)
+{
+    const char* list_key = config_type == "machine" ? BBL_JSON_KEY_MACHINE_LIST :
+                           config_type == "process" ? BBL_JSON_KEY_PROCESS_LIST :
+                           config_type == "filament" ? BBL_JSON_KEY_FILAMENT_LIST : nullptr;
+    if (list_key == nullptr || depth > 16) {
+        error = "can not resolve inherits \"" + parent_name + "\"";
+        return false;
+    }
+    const boost::filesystem::path profiles_dir = boost::filesystem::path(resources_dir()) / "profiles";
+    std::string parent_file;
+    boost::system::error_code ec;
+    for (boost::filesystem::directory_iterator it(profiles_dir, ec), end; !ec && it != end && parent_file.empty(); it.increment(ec)) {
+        if (!boost::filesystem::is_regular_file(it->status()) || it->path().extension() != ".json")
+            continue;
+        try {
+            boost::nowide::ifstream ifs(it->path().string());
+            json vendor = json::parse(ifs);
+            if (!vendor.contains(list_key) || !vendor[list_key].is_array())
+                continue;
+            for (const json& entry : vendor[list_key])
+                if (entry.is_object() && entry.value(BBL_JSON_KEY_NAME, std::string()) == parent_name) {
+                    parent_file = (profiles_dir / it->path().stem() / entry.value(BBL_JSON_KEY_SUB_PATH, std::string())).string();
+                    break;
+                }
+        } catch (std::exception&) {
+            // not a vendor index, or unreadable: keep searching
+        }
+    }
+    if (parent_file.empty() || !boost::filesystem::exists(parent_file)) {
+        error = "can not find the system preset \"" + parent_name + "\" it inherits from in " + profiles_dir.string();
+        return false;
+    }
+
+    DynamicPrintConfig config;
+    std::map<std::string, std::string> key_values;
+    std::string reason;
+    try {
+        config.load_from_json(parent_file, rule, key_values, reason);
+    } catch (std::exception& ex) {
+        reason = ex.what();
+    }
+    if (!reason.empty()) {
+        error = "can not load " + parent_file + ": " + reason;
+        return false;
+    }
+    const std::string grandparent = config.has("inherits") ? config.opt_string("inherits") : std::string();
+    if (!grandparent.empty()) {
+        if (!load_inherited_config(config_type, grandparent, rule, parent_config, parent_filament_id, error, depth + 1))
+            return false;
+        parent_config.apply(config);
+    } else
+        parent_config = std::move(config);
+    if (auto it = key_values.find(BBL_JSON_KEY_FILAMENT_ID); it != key_values.end() && !it->second.empty())
+        parent_filament_id = it->second;
+    return true;
+}
+
 int CLI::run(int argc, char **argv)
 {
     // Mark the main thread for the debugger and for runtime checks.
@@ -1727,6 +1791,20 @@ int CLI::run(int argc, char **argv)
             else {
                 boost::nowide::cerr <<__FUNCTION__ << boost::format(": unknown config type %1% of file %2% in load-settings") % config_type % file;
                 return CLI_CONFIG_FILE_ERROR;
+            }
+            // Ginger: apply the file on top of the preset it inherits from (see load_inherited_config).
+            if (const std::string parent = config.has("inherits") ? config.opt_string("inherits") : std::string(); !parent.empty()) {
+                DynamicPrintConfig full_config;
+                std::string parent_filament_id, error;
+                if (!load_inherited_config(config_type, parent, config_substitution_rule, full_config, parent_filament_id, error)) {
+                    boost::nowide::cerr << __FUNCTION__ << ": " << file << ": " << error << std::endl;
+                    return CLI_CONFIG_FILE_ERROR;
+                }
+                full_config.apply(config);
+                config = std::move(full_config);
+                if (config_type == "filament" && filament_id.empty())
+                    filament_id = parent_filament_id;
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": " << file << " resolved on top of inherited preset " << parent;
             }
             config.normalize_fdm();
 
