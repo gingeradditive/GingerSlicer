@@ -1670,6 +1670,16 @@ int CLI::run(int argc, char **argv)
                 input_index++;
             }
             catch (std::exception& e) {
+                // Ginger: with --slice N the 3MF loader keeps only plate N's objects and throws when there are
+                // none. The plate list it read (obj_inst_map is what the loader fills) says whether plate N
+                // exists and is empty. Only for the first file, the 3MF that plate list comes from.
+                if (first_file && boost::algorithm::iends_with(file, ".3mf") && plate_to_slice > 0 &&
+                    plate_to_slice <= int(plate_data_src.size()) && plate_data_src[plate_to_slice - 1]->obj_inst_map.empty()) {
+                    const std::string message = "plate " + std::to_string(plate_to_slice) + " is empty";
+                    boost::nowide::cerr << file << ": " << message << std::endl;
+                    record_exit_reson(outfile_dir, CLI_NO_SUITABLE_OBJECTS, plate_to_slice, message, sliced_info);
+                    flush_and_exit(CLI_NO_SUITABLE_OBJECTS);
+                }
                 boost::nowide::cerr << file << ": " << e.what() << std::endl;
                 record_exit_reson(outfile_dir, CLI_DATA_FILE_ERROR, 0, cli_errors[CLI_DATA_FILE_ERROR], sliced_info);
                 flush_and_exit(CLI_DATA_FILE_ERROR);
@@ -4948,6 +4958,18 @@ int CLI::run(int argc, char **argv)
                 //Print       fff_print;
                 std::vector<size_t> plate_triangle_counts(partplate_list.get_plate_count(), 0);
 
+                // Ginger: --slice 0 skips empty plates (see below), so with every plate empty there is nothing to do.
+                if (plate_to_slice == 0) {
+                    bool all_empty = true;
+                    for (int index = 0; index < partplate_list.get_plate_count() && all_empty; index++)
+                        all_empty = partplate_list.get_plate(index)->empty();
+                    if (all_empty) {
+                        boost::nowide::cerr << "all plates are empty" << std::endl;
+                        record_exit_reson(outfile_dir, CLI_NO_SUITABLE_OBJECTS, 0, "all plates are empty", sliced_info);
+                        flush_and_exit(CLI_NO_SUITABLE_OBJECTS);
+                    }
+                }
+
                 while(!finished)
                 {
                     //BBS: slice every partplate one by one
@@ -4971,6 +4993,12 @@ int CLI::run(int argc, char **argv)
                         start_time = (long long)Slic3r::Utils::get_current_time_utc();
                         //get the current partplate
                         Slic3r::GUI::PartPlate* part_plate = partplate_list.get_plate(index);
+                        // Ginger: --slice 0 skips a plate with no object, as the GUI's "Slice all" does.
+                        // (--slice N on an empty plate stops at load time, see the 3MF load catch.)
+                        if (plate_to_slice == 0 && part_plate->empty()) {
+                            BOOST_LOG_TRIVIAL(info) << "plate " << index+1 << " is empty, skipped" << std::endl;
+                            continue;
+                        }
                         part_plate->get_print(&print, &gcode_result, &print_index);
 
                         print_fff = dynamic_cast<Print *>(print);
