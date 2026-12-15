@@ -6218,6 +6218,11 @@ void attach_console_on_demand(){
 #ifdef _WIN32
     static bool console_attached = false;
 
+    // Ginger: stdout already usable (console exe, or output redirected to a file or pipe): reopening
+    // it on CONOUT$ would throw the redirection away.
+    if (HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE); out != nullptr && out != INVALID_HANDLE_VALUE && GetFileType(out) != FILE_TYPE_UNKNOWN)
+        return;
+
     if (!console_attached) {
         // Try attaching to the parent console first
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {

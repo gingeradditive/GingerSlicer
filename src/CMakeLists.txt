@@ -177,6 +177,16 @@ if (WIN32)
     add_dependencies(GingerSlicer_app_gui GingerSlicer)
     set_target_properties(GingerSlicer_app_gui PROPERTIES OUTPUT_NAME "Ginger-Slicer")
     target_link_libraries(GingerSlicer_app_gui PRIVATE boost_headeronly)
+
+    # Ginger: console-subsystem twin of the GUI shim, for the command line: the shell waits for it,
+    # gets its exit code and its stdout/stderr (the WIN32 shim returns at once and has no streams).
+    add_executable(GingerSlicer_app_console GingerSlicer_app_msvc.cpp ${CMAKE_CURRENT_BINARY_DIR}/GingerSlicer.rc)
+    if(MSVC)
+        target_link_options(GingerSlicer_app_console PUBLIC "$<$<CONFIG:RELEASE>:/DEBUG>")
+    endif()
+    add_dependencies(GingerSlicer_app_console GingerSlicer)
+    set_target_properties(GingerSlicer_app_console PROPERTIES OUTPUT_NAME "Ginger-Slicer-console")
+    target_link_libraries(GingerSlicer_app_console PRIVATE boost_headeronly)
 endif ()
 
 # Link the resources dir to where Slic3r GUI expects it
@@ -283,6 +293,7 @@ if (WIN32)
     install(TARGETS GingerSlicer RUNTIME DESTINATION ".")
     if (MSVC)
         install(TARGETS GingerSlicer_app_gui RUNTIME DESTINATION ".")
+        install(TARGETS GingerSlicer_app_console RUNTIME DESTINATION ".")
     endif ()
     install(FILES ${output_dlls_${build_type}} DESTINATION ".")
 else ()

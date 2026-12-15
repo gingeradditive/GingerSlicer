@@ -317,7 +317,7 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   `--sweep "parameter:start:end:step"` (explicit, step > 0), global or
   per-object with `@Object name` (entries separated by `;`, matched by
   ModelObject name) together with `--slice N`:
-  `Ginger-Slicer.exe --slice 2 --sweep "screw_law_restart_scale:1:1.8@Cube" --outputdir out project.3mf`.
+  `Ginger-Slicer-console.exe --slice 2 --sweep "screw_law_restart_scale:1:1.8@Cube" --outputdir out project.3mf`.
   Parsed in `GingerSlicer.cpp` (slice branch) → `Print::set_calib_params`.
   With duplicate object names the first match wins. Fully headless: grep
   `Calib_Param_Sweep` / `;_ERS_SWEEP` in the output.
@@ -954,7 +954,7 @@ Aligned to OrcaSlicer PR **#11435** (Clipper2 multiline), **#11765**
   would turn each half arc into a turn and a half):
 
   ```
-  build/src/Release/Ginger-Slicer.exe --slice 0 --outputdir out project.3mf
+  build/src/Release/Ginger-Slicer-console.exe --slice 0 --outputdir out project.3mf
   grep -c "^G3 .*X.*Y.*I.*J" out/plate_1.gcode   # must be even, 2 per lift
   grep -n "^G3.* P" out/plate_1.gcode            # must be empty
   ```

@@ -69,10 +69,11 @@ wxWidgets GUI, CMake. The repository `gingeradditive/GingerSlicer` is **public**
   code is tail's: check the output for `LNK`/`error` lines.
 - Windows needs CMake 3.13–3.31 (4.x stops at configure). Full setup: `build_release_vs2022.bat`.
 - macOS / Linux: `build_release_macos.sh`, `build_linux.sh -h` (dependencies in `deps/build/`).
-- Headless slicing (the project 3MF must embed its settings; logs go to stderr):
+- Headless slicing with the console exe, which waits and returns the exit code (the project 3MF must
+  embed its settings; the log goes to stdout):
   ```
-  build/src/Release/Ginger-Slicer.exe --slice <plate|0> --outputdir <dir> project.3mf
-  build/src/Release/Ginger-Slicer.exe --slice 2 --sweep "screw_law_restart_scale:1:1.8" --outputdir out project.3mf
+  build/src/Release/Ginger-Slicer-console.exe --slice <plate|0> --outputdir <dir> project.3mf
+  build/src/Release/Ginger-Slicer-console.exe --slice 2 --sweep "screw_law_restart_scale:1:1.8" --outputdir out project.3mf
   ```
   Output: `<dir>/plate_N.gcode`. Ginger pellet profiles use `filament_diameter = 1.12838` (1 mm²), so
   ΔE in mm equals extruded volume in mm³.
