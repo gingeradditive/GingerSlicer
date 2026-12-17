@@ -1039,6 +1039,36 @@ static void load_downward_settings_list_from_config(std::string config_file, std
     }
 }
 
+// Ginger: in the GUI a system preset gets its type from the vendor index list that names it (machine_list /
+// process_list / filament_list, PresetBundle::load_vendor_configs_from_json), so the preset file itself may carry
+// no "type" and no "from". Returns the type of the system preset with this name, empty if no vendor index lists it.
+static std::string system_preset_type(const std::string& name)
+{
+    if (name.empty())
+        return std::string();
+    const std::pair<const char*, const char*> lists[] = {{BBL_JSON_KEY_MACHINE_LIST, "machine"},
+                                                         {BBL_JSON_KEY_PROCESS_LIST, "process"},
+                                                         {BBL_JSON_KEY_FILAMENT_LIST, "filament"}};
+    const boost::filesystem::path profiles_dir = boost::filesystem::path(resources_dir()) / "profiles";
+    boost::system::error_code ec;
+    for (boost::filesystem::directory_iterator it(profiles_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!boost::filesystem::is_regular_file(it->status()) || it->path().extension() != ".json")
+            continue;
+        try {
+            boost::nowide::ifstream ifs(it->path().string());
+            json vendor = json::parse(ifs);
+            for (const auto& [list_key, type] : lists)
+                if (vendor.contains(list_key) && vendor[list_key].is_array())
+                    for (const json& entry : vendor[list_key])
+                        if (entry.is_object() && entry.value(BBL_JSON_KEY_NAME, std::string()) == name)
+                            return type;
+        } catch (std::exception&) {
+            // not a vendor index, or unreadable: keep searching
+        }
+    }
+    return std::string();
+}
+
 // Ginger: --load-settings / --load-filaments take a preset file that may only hold its differences from the
 // preset named in "inherits" (every vendor leaf profile, and every user preset). Resolve that chain the way the
 // GUI does (PresetBundle::load_vendor_configs_from_json / parse_subfile): the parent is looked up by name in the
@@ -1781,6 +1811,12 @@ int CLI::run(int argc, char **argv)
             if (from_iter != key_values.end()) {
                 config_from = from_iter->second;
             }
+            // Ginger: a vendor preset may carry no "from" or "type": take them from the vendor index that lists it,
+            // as the GUI does, and for a user preset without "type" take the type of the system preset it inherits.
+            const std::string system_type = system_preset_type(config_name);
+            if (auto declared = key_values.find(BBL_JSON_KEY_TYPE); config_from.empty() && !system_type.empty() &&
+                (declared == key_values.end() || declared->second == system_type))
+                config_from = "system";
             if ((config_from != "system")&&(config_from != "User")&&(config_from != "user")) {
                 boost::nowide::cerr <<__FUNCTION__ << boost::format(":file %1%'s from %2% unsupported") % file % config_from;
                 return CLI_CONFIG_FILE_ERROR;
@@ -1790,6 +1826,9 @@ int CLI::run(int argc, char **argv)
             if (type_iter != key_values.end()) {
                 config_type = type_iter->second;
             }
+            if (config_type.empty())
+                config_type = (config_from == "User" || config_from == "user") ?
+                                  system_preset_type(config.has("inherits") ? config.opt_string("inherits") : std::string()) : system_type;
             if (config_type == "machine") {
                 //config.set("printer_settings_id", config_name, true);
                 //printer_inherits = config.option<ConfigOptionString>("inherits", true)->value;
