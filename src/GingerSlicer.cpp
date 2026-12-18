@@ -17,6 +17,7 @@
     #endif /* SLIC3R_GUI */
 #endif /* WIN32 */
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <cstring>
@@ -1457,6 +1458,22 @@ int CLI::run(int argc, char **argv)
         BOOST_LOG_TRIVIAL(error) << boost::format("load_assemble_list should not be used with input model files to load and should not be sued with transforms");
         record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
         flush_and_exit(CLI_INVALID_PARAMS);
+    }
+    // Ginger: --slice without a model produces nothing: report it, unless --export-settings is the output asked for.
+    auto has_action = [this](const char* action) { return std::find(m_actions.begin(), m_actions.end(), action) != m_actions.end(); };
+    if (has_action("slice") && !has_action("export_settings") && load_assemble_list.empty() && m_input_files.empty()) {
+        boost::nowide::cerr << "--slice needs a model or project file to slice" << std::endl;
+        record_exit_reson(outfile_dir, CLI_INVALID_PARAMS, 0, cli_errors[CLI_INVALID_PARAMS], sliced_info);
+        flush_and_exit(CLI_INVALID_PARAMS);
+    }
+    // Ginger: create the whole --outputdir tree; the G-code export creates only the last folder level.
+    if (!outfile_dir.empty()) {
+        boost::system::error_code ec;
+        boost::filesystem::create_directories(outfile_dir, ec);
+        if (ec) {
+            boost::nowide::cerr << "can not create the output folder " << outfile_dir << ": " << ec.message() << std::endl;
+            flush_and_exit(CLI_INVALID_PARAMS);
+        }
     }
     if (load_assemble_list.empty()) {
         for (const std::string& file : m_input_files) {
@@ -4804,7 +4821,11 @@ int CLI::run(int argc, char **argv)
             //FIXME check for mixing the FFF / SLA parameters.
             // or better save fff_print_config vs. sla_print_config
             //m_print_config.save(m_config.opt_string("save"));
-            m_print_config.save_to_json(m_config.opt_string(opt_key), std::string("project_settings"), std::string("project"), std::string(GingerSlicer_VERSION));
+            // Ginger: a relative path goes into --outputdir, like the G-code and --export-3mf.
+            boost::filesystem::path settings_path(m_config.opt_string(opt_key));
+            if (settings_path.is_relative() && !m_config.opt_string("outputdir").empty())
+                settings_path = boost::filesystem::path(m_config.opt_string("outputdir")) / settings_path;
+            m_print_config.save_to_json(settings_path.string(), std::string("project_settings"), std::string("project"), std::string(GingerSlicer_VERSION));
         } else if (opt_key == "info") {
             // --info works on unrepaired model
             for (Model &model : m_models) {
