@@ -137,12 +137,12 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
     float finishing_flowrate = float(m_config.spiral_finishing_flow_ratio.value);
 
     // Ginger: the travel moves are dropped below so that each spiral layer blends into the previous one. On the
-    // first spiral layer the previous layer is the last bottom layer, which may end far from the wall (an
+    // first spiral layer the previous layer is the last bottom layer, which ends somewhere on the bottom (an
     // Archimedean or concentric bottom started at the wall ends at the centre): dropping the travel there turns
-    // it into an extrusion across the bottom. When that distance is beyond the XY smoothing distance, keep the
-    // moves before the first extrusion (retract, lift, travel, unlift, deretract) as they were generated; a lift
-    // keeps its height above the layer Z, the rest is flattened to the spiral start Z as usual.
-    bool keep_travel = m_transition_layer && first_travel_dist > std::max(max_xy_dist_for_smoothing, float(EPSILON));
+    // it into an extrusion across the bottom, at any distance. Keep the moves before the first extrusion (retract,
+    // lift, travel, unlift, deretract) as they were generated; a lift keeps its height above the layer Z, the rest
+    // is flattened to the spiral start Z as usual.
+    bool keep_travel = m_transition_layer && first_travel_dist > float(EPSILON);
     bool printing    = false;
 
     float len = 0.f;

@@ -317,6 +317,14 @@ static t_config_enum_values s_keys_map_GapFillTarget {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(GapFillTarget)
 
+// Ginger
+static t_config_enum_values s_keys_map_OverhangMeasuredOn {
+    { "outline",        omoOutline },
+    { "all_lines",      omoAllLines },
+    { "walls_solid",    omoWallsSolid },
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(OverhangMeasuredOn)
+
 static const t_config_enum_values s_keys_map_SLADisplayOrientation = {
     { "landscape",      sladoLandscape},
     { "portrait",       sladoPortrait}
@@ -1217,6 +1225,28 @@ void PrintConfigDef::init_fff_params()
     def->min = 0;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloatOrPercent(0, false));
+
+    // Ginger
+    def = this->add("overhang_measured_on", coEnum);
+    def->label = L("Overhang measured on");
+    def->category = L("Speed");
+    def->tooltip = L("What the overhang of a wall is measured on, on the layer below, to choose the overhang speed.\n\n"
+                     "Layer outline: the outline of the layer below. A wall leaning into the part lies over the "
+                     "interior of that outline and is never slowed down, whatever is printed there.\n"
+                     "All printed lines: the lines printed on the layer below, sparse infill included. A wall "
+                     "leaning into the part is slowed down where nothing was printed under it.\n"
+                     "Walls and solid infill: as above, but sparse infill does not hold up a wall.\n\n"
+                     "With the last two, a wall is checked along its whole length, not only at its corners. "
+                     "Bridges are not affected.");
+    def->enum_keys_map = &ConfigOptionEnum<OverhangMeasuredOn>::get_enum_values();
+    def->enum_values.push_back("outline");
+    def->enum_values.push_back("all_lines");
+    def->enum_values.push_back("walls_solid");
+    def->enum_labels.push_back(L("Layer outline"));
+    def->enum_labels.push_back(L("All printed lines"));
+    def->enum_labels.push_back(L("Walls and solid infill"));
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<OverhangMeasuredOn>(omoOutline));
 
     def = this->add("bridge_speed", coFloat);
     def->label = L("External");
@@ -5044,6 +5074,18 @@ void PrintConfigDef::init_fff_params()
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionFloats { 0. });
 
+    def = this->add("screw_law_flow_slope", coFloats);
+    def->label = L("Flow change slope");
+    def->tooltip = L("Smooths the speed changes inside a run (overhang slowdown, a change of feature) with the extrusion rate "
+                     "smoothing: the flow commanded to the screw changes by at most this many mm³/s per second. The slowdown "
+                     "comes before the slower stretch, the speed-up after it. The stops stay with the law: no ramp across them, "
+                     "the restart and the end are designed as without this setting. Smoothing segment length and Apply only "
+                     "on external features (Speed > Advanced) apply. 0 = off.");
+    def->sidetext = u8"mm³/s²";
+    def->min = 0.;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats { 0. });
+
     def = this->add("screw_law_parameters", coStrings);
     def->label = L("Screw characterization");
     def->tooltip = L("Characterization of the screw, the nozzle and the material (JSON: machine, model, coef, knobs, stop, "
@@ -5064,7 +5106,7 @@ void PrintConfigDef::init_fff_params()
   "dt_coast": 0.025,
   "pause_s": 0.3,
   "end_from_state": false,
-  "stop_travel_mm": 3.0,
+  "stop_travel_mm": 10.0,
   "first_stop_s": 5.0,
   "sim_dt": 0.002,
   "z_max_v": 7.0,

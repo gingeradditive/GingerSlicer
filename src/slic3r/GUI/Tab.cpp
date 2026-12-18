@@ -2291,6 +2291,7 @@ optgroup->append_single_option_line("top_bottom_infill_wall_overlap", "strength_
         line.append_option(optgroup->get_option("overhang_3_4_speed"));
         line.append_option(optgroup->get_option("overhang_4_4_speed"));
         optgroup->append_line(line);
+        optgroup->append_single_option_line("overhang_measured_on");
         optgroup->append_separator();
         line = { L("Bridge"), L("Set speed for external and internal bridges") };
         line.append_option(optgroup->get_option("bridge_speed"));
@@ -3574,6 +3575,7 @@ void TabFilament::build()
         optgroup->append_single_option_line("screw_law_coast_scale");
         optgroup->append_single_option_line("screw_law_anchor");
         optgroup->append_single_option_line("screw_law_short_run_min_speed");
+        optgroup->append_single_option_line("screw_law_flow_slope");
         optgroup = page->new_optgroup(L("Screw characterization"), L"param_advanced");
         option = optgroup->get_option("screw_law_parameters");
         option.opt.full_width = true;
@@ -3696,7 +3698,7 @@ void TabFilament::toggle_options()
     if (m_active_page->title() == L("Screw law")) {
         const bool screw_law = m_config->opt_bool("screw_law_enable", 0);
         for (auto el : {"screw_law_restart_scale", "screw_law_coast_scale", "screw_law_anchor", "screw_law_short_run_min_speed",
-                        "screw_law_parameters"})
+                        "screw_law_flow_slope", "screw_law_parameters"})
             toggle_option(el, screw_law);
     }
     if (m_active_page->title() == L("Filament"))

@@ -14,7 +14,8 @@
   `;_ERS_RAMPUP`, `;_ERS_RAMPDOWN`, `;_ERS_EXIT`. Enabled per filament (`screw_law_*`) or with
   `GINGER_SCREW_LAW=<json>` for research.
 - PressureEqualizer is Orca's, except re-emitted feedrates are quantized to 0.1 mm/s (not 1 mm/s):
-  pellet beads are several mm², so 1 mm/s is a mm³/s-scale flow error.
+  pellet beads are several mm², so 1 mm/s is a mm³/s-scale flow error. Also the last extruding line
+  of a segment is smoothed (Orca's loop stops one line short).
 - Calibration: only "Parameter tuning (per-layer sweep)" (`CalibMode::Calib_Param_Sweep`,
   `Param_Sweep_Dlg`). The stock filament calibrations are removed; do not bring them back. Load
   objects BEFORE setting a sweep (`load_files` resets the calib mode).

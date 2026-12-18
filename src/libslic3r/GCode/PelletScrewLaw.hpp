@@ -179,6 +179,9 @@ struct MachineParams {
     double end_dt = 0.001, dt_coast = 0.025, pause_s = 0.3;
     bool   end_from_state = false;        // false = design_end from steady state (as v51-v57)
     double stop_travel_mm = 3.0;          // a gap is a STOP if XY travel >= this, or it has a Z move / G4
+    // true: the Z moves of a gap add their |dZ| to the travel and a Z move is a STOP only through stop_travel_mm, so a
+    // layer change with a stacked seam stays inside the run (optional in the JSON, false = every Z move is a STOP)
+    bool   stop_travel_counts_z = false;
     double pause_assumed_s = 300.0;       // print pause / filament change (M600, PAUSE, ;PAUSE_PRINT ...): its real length is
                                           // unknown, timed as a stop of this length (optional in the JSON)
     double first_stop_s = 5.0;            // assumed stop after START_PRINT
@@ -343,15 +346,17 @@ struct Move {
 };
 
 // Run = consecutive extrusion moves between two stops (MVP sec. 6 decision 5). Gaps without a stop (XY travel
-// < stop_travel_mm, no Z move, no G4, no retraction) stay inside the run.
+// < stop_travel_mm, no Z move - or XY + |dZ| < stop_travel_mm with machine.stop_travel_counts_z -, no G4, no retraction)
+// stay inside the run.
 struct Run {
     size_t first = 0, last = 0;    // indices (in the chunk) of the first and the last extrusion move
     double L = 0.;                 // extrusion path length (in-run short travels excluded)
     double v_start = 0., A_start = 0., v_end = 0., A_end = 0.;   // first / last mm: v = commanded F, A = E / L
     int    layer = 0;
     bool   arc = false;            // contains G2/G3 -> unsupported
-    // Spiral vase: the run goes on across the chunk boundary without a stop. open_start: it continues the last run of
-    // the previous chunk (no restart); open_end: it continues in the next chunk (no END, no pause, no exit).
+    // Spiral vase, or a layer change without a stop (machine.stop_travel_counts_z): the run goes on across the chunk
+    // boundary. open_start: it continues the last run of the previous chunk (no restart); open_end: it continues in the
+    // next chunk (no END, no pause, no exit).
     bool   open_start = false, open_end = false;
 };
 
@@ -379,7 +384,7 @@ public:
         size_t gap_eonly = 0;          // E-only moves with E > 0 between two runs (e.g. retract_restart_extra): a second injection
         size_t user_pauses = 0;        // print pauses / filament changes seen (timed as machine.pause_assumed_s)
         size_t chunk_splits = 0;       // run apparently continuing across a chunk boundary (no stop): split there
-        size_t chunk_joins = 0;        // run continuing across a chunk boundary announced by the caller (spiral vase): kept open
+        size_t chunk_joins = 0;        // run continuing across a chunk boundary without a stop (spiral vase, stop_travel_counts_z): kept open
         size_t full = 0, fast_end_trunc = 0, fast_trunc = 0;   // short-run policy B outcomes (planned, not emitted)
         size_t short_slowed = 0, short_at_min = 0;             // runs slowed down by short_run_min_v (of which at the minimum)
         size_t unsupported_runs = 0;   // runs with arcs
@@ -403,6 +408,7 @@ public:
         size_t strappo_reverses = 0, strappo_reverse_short = 0; double strappo_reverse_mm3 = 0.;   // stop.strappo_reverse_mm3
         std::map<std::string, size_t> strappo_fallback;   // strappo not possible -> old exit, by reason
         size_t tail_speed_cuts = 0, tail_fits = 0, tail_fit_fallbacks = 0, tiny_skipped = 0, fine_xy = 0, vertex_snaps = 0;
+        size_t end_speed_cuts = 0;     // ENDs designed at a slower input speed of the stretch they cover (emit_run)
         // law_general: which bound set the anchor, fit_total step-downs, why the coast stopped (emitted plans)
         size_t xs_formula = 0, xs_knob = 0, xs_cap_A = 0, xs_fG1 = 0, xs_eonly = 0, fits = 0, creep_capped = 0;
         size_t end_floor_abs = 0, end_floor_rel = 0, end_T_cmax = 0, end_coarse = 0;
@@ -432,6 +438,8 @@ public:
     // Gap length (XY travel, mm) from which the stage counts a STOP (machine.stop_travel_mm of the law loaded by the last
     // create, 3 before): GCode.cpp lifts at every such travel.
     static double active_stop_travel_mm();
+    // machine.stop_travel_counts_z of the law loaded by the last create: GCode.cpp adds the layer change Z to the travel.
+    static bool   active_stop_travel_counts_z();
 
     // Throws Slic3r::RuntimeError in Emit mode with absolute E (cfg.relative_e false).
     explicit PelletScrewLaw(ScrewLaw::LawParams lp, ScrewLaw::StageConfig cfg = ScrewLaw::StageConfig(),
@@ -441,7 +449,12 @@ public:
     // ";_ERS_LAW" comment lines only (Annotate). Emit throws Slic3r::RuntimeError on a guardrail.
     // run_continues: the next chunk goes on with the last run of this one without a stop (a spiral vase layer that is not
     // the last of its object): that run is left open (no END here, no restart there) instead of being split.
-    std::string process_layer(std::string &&gcode, bool run_continues = false);
+    // more_layers (machine.stop_travel_counts_z only): true from the layer pipelines. The layer change belongs to the
+    // gap after the last run of the layer, so the stage holds the text from the first extrusion of each layer on and
+    // processes it with the next layer up to its first extrusion (one layer later): find_runs sees the whole gap and keeps
+    // the run open when it is no stop. false: everything held is processed now (the NOP layer the pipelines add at the
+    // end, the chunks between objects).
+    std::string process_layer(std::string &&gcode, bool run_continues = false, bool more_layers = false);
     // Sequential (by object) printing: the next chunks are the first layers of another object (layer count from 1 again).
     void        begin_object();
     void        log_stats() const;
@@ -462,6 +475,7 @@ public:
     void set_timing_sink(TimingSink sink) { m_timing_sink = std::move(sink); }
 
 private:
+    std::string process_chunk(std::string &&gcode, bool run_continues);   // one chunk through the stage (process_layer)
     void parse(const std::string &g);          // C1: m_moves of the chunk, parser state kept across chunks
     void move_time();                          // C2: Klipper-like trapezoids with lookahead over the chunk
     void find_runs();                          // C2: m_runs of the chunk + stop causes
@@ -555,7 +569,9 @@ private:
     bool   m_gap_open = false, m_gap_stop = false;
     bool   m_run_continues = false;            // process_layer(run_continues) of the chunk being processed
     bool   m_run_open = false;                 // the last run of the previous chunk was left open (spiral vase)
-    double m_gap_xy = 0.;
+    double m_gap_xy = 0.;                      // gap length: XY travel (+ |dZ| with stop_travel_counts_z)
+    bool   m_gap_z = false;                    // the gap has a Z move (stop_travel_counts_z: the head left the layer height)
+    std::string m_hold;                        // stop_travel_counts_z: text from the first extrusion of the last layer on
     // END design cache: (v, A, k_c) -> segments (design_end from the steady state only depends on these)
     std::map<std::tuple<double, double, double>, std::pair<double, std::vector<ScrewLaw::Segment>>> m_end_cache;
     double m_t_last = 0.;                      // end time of the last timed move (provisional end of the piece)

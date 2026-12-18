@@ -44,8 +44,9 @@ GingerSlicer. Each entry points to the primary source file when applicable.
 - **ERS — Extrusion Rate Smoothing** — Orca's post-processing pass
   (`PressureEqualizer`) that clamps `dV/dt` so volumetric flow changes do not
   exceed `max_volumetric_extrusion_rate_slope`, within continuous extrusion.
-  File: `src/libslic3r/GCode/PressureEqualizer.cpp`. It is NOT created when the
-  pellet screw law is on (the law owns every speed and flow transition of a run).
+  File: `src/libslic3r/GCode/PressureEqualizer.cpp`. With the pellet screw law
+  on, Orca's slope is forced to 0 and the pass runs only with the law's **Flow
+  change slope** (see Pellet screw law), inside the law's runs.
 
 - **Slope** (`max_volumetric_extrusion_rate_slope`) — Maximum allowed
   change in mm³/(s·s) during transitions between adjacent extrusion paths.
@@ -95,9 +96,21 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   reference are outside the repository (study `ginger-screw-dynamics`).
 
 - **Run / stop** — A run is a sequence of extrusion moves; a **stop** is an XY
-  travel ≥ `stop_travel_mm` (3 mm), a Z move without extrusion, a G4 or a
+  travel ≥ `stop_travel_mm` (10 mm), a Z move without extrusion, a G4 or a
   retraction. Comments (`;TYPE:`, `;WIDTH:`), F changes, fan lines and shorter
   gaps stay inside the run, so Arachne / feature changes never split a run.
+  With `machine.stop_travel_counts_z: true` in the law JSON (optional, default
+  false) a Z move is not a stop by itself: its |ΔZ| is added to the travel and
+  the gap is a stop only from `stop_travel_mm` on, so a layer change with a
+  stacked seam stays inside the run. `GCode::needs_retraction` adds the layer
+  change Z (`m_last_height`) to the first travel of the layer in the same way.
+  The layers reach the law as separate chunks and the layer change is at the
+  start of the next one, so `PelletScrewLaw::process_layer` holds each layer
+  from its first extrusion on and processes it with the next layer up to that
+  layer's first extrusion: `find_runs` sees the whole gap and leaves the run
+  open across the boundary (as in a spiral vase) when it has no stop. The
+  pipelines add one NOP layer at the end (as for the PressureEqualizer) to
+  release the last layer held.
 
 - **Restart** — Anchor (extrude-only injection, capped by
   `anchor_cap_A`·A and the Klipper extrude-only limit), creep, step-down,
@@ -148,6 +161,40 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   unless the slicer asked for less (`PelletScrewLaw::short_run_cap`, EMIT
   only). The stats count the runs slowed and those at the minimum.
 
+- **Flow change slope** (`screw_law_flow_slope`, Filament › Screw law, mm³/s²,
+  default 0 = off) — The law redesigns the restart and the end of a run; the
+  speed changes inside it (overhang slowdown, a change of feature) reach the
+  screw as steps, and the nozzle answers with `tau_f` (~0.18 s): a step down
+  leaves a fat bead at the start of the slower stretch (where an overhang
+  starts), a step up a thin one. With this set, `GCode` creates the
+  PressureEqualizer with this slope (`PressureEqualizer::set_screw_law`;
+  Orca's `max_volumetric_extrusion_rate_slope` stays forced to 0, so old
+  profiles carrying it keep their output), `max_volumetric_extrusion_rate_slope_segment_length`
+  and `extrusion_rate_smoothing_external_perimeter_only`: the slowdown comes
+  before the slower stretch, the speed-up after it, at a constant dQ/dt. Its
+  continuous segments end at the law's stops instead of Orca's 3 mm travel
+  (`advance_segment_beyond_small_gap`: `stop_travel_mm` of travel, the Z length
+  added with `stop_travel_counts_z`, otherwise any Z move, a retraction, a
+  G4; set from the law's parameters where the law is created), so no ramp
+  crosses a stop. The pass runs before the CoolingBuffer and the law, so the
+  law sees the ramps as input speeds: the restart is designed as before on the
+  first mm, which changes only when a slowed stretch is closer to the run start
+  than the ramp (the run then starts at the ramp's speed); the restart tail is
+  cut at the first ramp step (`tail speed cuts`), and the model integrates the
+  emitted moves, ramps included. No lead for the screw lag: the ramp ends where
+  the slower stretch starts. The last extruding line of a segment is smoothed
+  too (Orca's loop stopped one line short: after an overhang at 20 mm/s the
+  last line kept 119 mm/s); this applies to Orca's ERS as well.
+
+- **END speed** — The END covers the last `L_end` mm of the run (~0.3 s of
+  taper and coast). It is designed at the speed of the last mm unless the input
+  is slower somewhere in that stretch (an overhang slowdown, an ERS ramp): then
+  at the highest speed v whose stretch `L_end(v)` is nowhere slower than v
+  (bisection; `END speed cuts` in the law stats). The END is never laid faster
+  than the input, and it stays as long, and starts as close to the input
+  speed, as that allows: an overhang a few mm before a full-speed last line
+  gives a shorter END on the last line, not an END at the overhang speed.
+
 - **What the law takes over** (takeover, 2026-10-30) — With the law on,
   `PelletScrewLaw::takeover()` forces in `Print::apply`, before any diff (so
   objects and regions too), the settings the law replaces: retraction length
@@ -162,7 +209,8 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   `Print::validate` keeps only the structural errors: more than one filament,
   prime tower, arc fitting, absolute E.
   `GCode::needs_retraction` lifts (Normal lift) at every travel ≥
-  `stop_travel_mm` and `retract()` ignores `retract_lift_enforce`. Print pauses
+  `stop_travel_mm` (layer change Z included with `stop_travel_counts_z`) and
+  `retract()` ignores `retract_lift_enforce`. Print pauses
   / filament changes (`;PAUSE_PRINT`, M600, PAUSE…) are timed as
   `machine.pause_assumed_s` (300 s). Design: the stage still rebuilds runs and
   stops from the G-code text; next step (planned) is the hybrid split — the
@@ -183,7 +231,7 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   open run (its END already lost) is an export error. The solid bottom layers keep
   their runs and stops. A Z move below 5 µm (the spiral layer change rewrites Z to
   the height the head is already at) is not a stop. The restart and the END are
-  designed on the first / last mm of the run, i.e. on the spiral flow ramps
+  designed on the first mm / the END stretch of the run, i.e. on the spiral flow ramps
   (`spiral_starting_flow_ratio`, `spiral_finishing_flow_ratio`).
   By object: one stage for the whole export (`GCode::m_screw_law_seq`), so the
   screw state carries over from one object to the next. The moves between two
@@ -394,8 +442,8 @@ GingerSlicer. Each entry points to the primary source file when applicable.
   `src/libslic3r/GCode/CoolingBuffer.cpp`.
 
 - **PressureEqualizer** — Final post-process pass over the G-code line
-  buffer. Owns Orca's ERS (not created when the pellet screw law is on). File:
-  `src/libslic3r/GCode/PressureEqualizer.cpp`.
+  buffer. Owns Orca's ERS (with the pellet screw law on, only through the law's
+  Flow change slope). File: `src/libslic3r/GCode/PressureEqualizer.cpp`.
 
 - **`PrintObjectSlice.cpp`** — Where 3D mesh becomes per-layer 2D
   `ExPolygon`s. Entry point for any future feature-size pre-check based on
@@ -520,8 +568,8 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   drops the travel moves of spiral layers so each layer blends into the one below. On the first spiral
   layer that would turn the centre → wall travel into an extrusion across the bottom (101 mm on a
   200 mm saucer), so `SpiralVase::process_layer` keeps the moves before the first extrusion of that
-  layer (retract, lift, travel, deretract) when the nozzle is farther from the start of the wall than
-  the spiral XY smoothing distance; later spiral layers still drop their travel.
+  layer (retract, lift, travel, deretract) at any distance from the start of the wall, also below the
+  spiral XY smoothing distance; later spiral layers still drop their travel.
 
 - **Connect brim / Brim minimum length** (`brim_connect`, `brim_min_length`, Others › Brim, both off
   by default) — The brim is a set of closed rings, one per offset of the brim area (`makeBrimInfill`,
@@ -905,6 +953,31 @@ Aligned to OrcaSlicer PR **#11435** (Clipper2 multiline), **#11765**
 - **Feature size vs nozzle** — On pellet (≥1 mm nozzles) geometric features
   smaller than ~`nozzle/2` will be silently dropped by the slicer. Future
   geometry-analyzer checks should warn before slicing.
+
+- **What the overhang slowdown measures walls on** (`overhang_measured_on`, Speed › Overhang speed ›
+  Overhang measured on; default `outline`, "Layer outline") — Orca measures how far a wall hangs
+  over the slice outline (`lslices`) of the layer below, so a wall leaning *into* the part lies over
+  the outline's interior and is never slowed, whatever is printed there. With one wall and sparse
+  infill that interior is mostly air: Lightning grows no tree where no top surface needs one, so on
+  a part whose walls lean inwards the wall stands on the wall below only, at full speed, and sags
+  where the same slope leaning outwards (slowed by the same curve) prints fine. `all_lines` measures
+  the walls against the beads actually printed on the layer below (walls, solid and sparse infill,
+  the Lightning wall lining, rib corridors); `walls_solid` leaves sparse infill out. Same
+  `overhang_1_4…4_4` curve, no new speeds; bridges keep the outline. The wall is sampled every half
+  width: Orca reads the overhang only at the path points and where the bead crosses a support edge,
+  and a straight wall leaning into the part runs inside the bead below, parallel to it, with both
+  ends resting on the walls it meets (a slot widening upwards: 160 mm at full speed between two
+  corners). Samples that change no speed are dropped again, so the G-code is split only where the
+  speed changes. Along each wall a short stretch follows its neighbours
+  (`ExtrusionQualityEstimator::follow_short_speed_runs`): a slowed gap under 1.5 widths between
+  full-speed stretches is bridged (dense infill crossing under the wall; one unsupported sample
+  slows two samples' worth of wall, since a segment takes the lower speed of its ends), unless the
+  outline overhangs there; a full-speed patch under 3 widths between slowed stretches (a branch
+  meeting the wall below) is slowed, so the screw does not see a flow step per branch. Per object
+  layer the strictest value among its regions is used. The support area is built once per layer in
+  `prepare_for_new_layer` (the layer's beads offset by half their width, one union). The
+  sparse-surface boundary is not the support edge: it lies on the lining axis, half a spacing inside
+  the wall, so `lslices − sparse surfaces` would still call a 45° inward wall supported.
 
 - **Layer-time warping** — On large pellet parts, layers with very long
   per-perimeter time allow material to crystallize/cool between passes,

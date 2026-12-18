@@ -210,6 +210,7 @@ LawParams LawParams::from_json_text(const std::string &text, const std::string &
     mp.pause_s             = req_num(m, "machine", "pause_s", path);
     mp.end_from_state      = req_bool(m, "machine", "end_from_state", path);
     mp.stop_travel_mm      = req_num(m, "machine", "stop_travel_mm", path);
+    mp.stop_travel_counts_z = opt_bool(m, "machine", "stop_travel_counts_z", mp.stop_travel_counts_z, nullptr, path);
     mp.first_stop_s        = req_num(m, "machine", "first_stop_s", path);
     mp.pause_assumed_s     = opt_num(m, "machine", "pause_assumed_s", mp.pause_assumed_s, nullptr, path);
     mp.sim_dt              = req_num(m, "machine", "sim_dt", path);
@@ -1289,7 +1290,9 @@ int self_test(const LawParams &lp, FILE *out)
 //   restart is in the next chunk) uses the provisional end-of-chunk = stop timing (counted, "provisional").
 // - STOP = in the gap after an extrusion: XY travel (summed path) >= stop_travel_mm, or a Z move without
 //   extrusion, or a G4, or a retraction (E < 0, also during a wipe). Extrusions with a Z change (scarf) are
-//   extrusions. Short gaps stay inside the run.
+//   extrusions. Short gaps stay inside the run. With machine.stop_travel_counts_z the Z moves add their |dZ| to the
+//   travel instead of being a stop: a layer change with a stacked seam is a short gap; process_layer then cuts the
+//   chunks at the first extrusion of each layer, so that the layer change is in the same chunk as the run before it.
 // - Model: law_tuned.step on a fixed grid t = i * sim_dt over the whole print, commanded screw flow sampled
 //   at the grid points from the trapezoid of the move (as kp2.timeline), delivered = eta * commanded,
 //   negative flows (retractions, reverse) = screw stopped. Stops are just moves with zero screw flow.
@@ -1372,6 +1375,28 @@ void sl_words(const char *p, const char *end, Words &w)
     }
 }
 
+// Offset of the first line of g that extrudes (G0-G3 with an X or Y word and E > 0, relative E), npos if none.
+size_t sl_first_extrusion(const std::string &g)
+{
+    const char *base = g.data();
+    size_t pos = 0;
+    while (pos < g.size()) {
+        const void *nl = std::memchr(base + pos, '\n', g.size() - pos);
+        const size_t line_end = nl ? size_t(static_cast<const char*>(nl) - base) : g.size();
+        const char *p = base + pos, *end = base + line_end;
+        while (p < end && sl_space(*p)) ++p;
+        const bool g0123 = end - p >= 2 && sl_upper(p[0]) == 'G' && p[1] >= '0' && p[1] <= '3' &&
+                           (end - p == 2 || (!(p[2] >= '0' && p[2] <= '9') && p[2] != '.'));   // not G10, G1.5
+        if (g0123) {
+            Words wd;
+            sl_words(p + 2, end, wd);
+            if ((wd.has('X') || wd.has('Y')) && wd.has('E') && wd.get('E') > 1e-9) return pos;
+        }
+        pos = nl ? line_end + 1 : g.size();
+    }
+    return std::string::npos;
+}
+
 // Klipper extended parameter KEY=value (case-insensitive key) in [p, end); false if missing.
 bool sl_param(const char *p, const char *end, const char *key, double &out)
 {
@@ -1447,8 +1472,10 @@ double sl_junction(const Move &m0, const Move &m1, double e_icv)
 #define SL_LOG_ERROR(expr) BOOST_LOG_TRIVIAL(error) << expr
 #endif
 
-// machine.stop_travel_mm of the law loaded by the last create (exports are sequential), read by GCode::needs_retraction
+// machine.stop_travel_mm / stop_travel_counts_z of the law loaded by the last create (exports are sequential), read by
+// GCode::needs_retraction
 static double s_active_stop_travel_mm = 3.0;
+static bool   s_active_stop_travel_counts_z = false;
 
 bool PelletScrewLaw::enabled_from_env()
 {
@@ -1602,6 +1629,7 @@ std::unique_ptr<PelletScrewLaw> PelletScrewLaw::create(const PrintConfig &config
     cfg.relative_e = config.use_relative_e_distances.value;
     if (!config.nozzle_diameter.values.empty()) cfg.nozzle_d = config.nozzle_diameter.get_at(0);
     s_active_stop_travel_mm = lp.mach.stop_travel_mm;
+    s_active_stop_travel_counts_z = lp.mach.stop_travel_counts_z;
     // Settings that would make the law fail silently at the printer: errors before the export starts.
     {
         auto bad = [&](const std::string &msg) {
@@ -1640,6 +1668,7 @@ std::unique_ptr<PelletScrewLaw> PelletScrewLaw::create(const PrintConfig &config
 #endif // SCREWLAW_STANDALONE
 
 double PelletScrewLaw::active_stop_travel_mm() { return s_active_stop_travel_mm; }
+bool   PelletScrewLaw::active_stop_travel_counts_z() { return s_active_stop_travel_counts_z; }
 
 PelletScrewLaw::PelletScrewLaw(ScrewLaw::LawParams lp, ScrewLaw::StageConfig cfg, ScrewLaw::StageMode mode, bool dump)
     : m_lp(std::move(lp)), m_cfg(cfg), m_mode(mode), m_dump(dump)
@@ -2092,14 +2121,16 @@ void PelletScrewLaw::find_runs()
             cur.last = i;
             cur.L += m.L;
             cur.arc |= m.arc;
-            m_gap_open = true; m_gap_stop = false; m_gap_xy = 0.;
+            m_gap_open = true; m_gap_stop = false; m_gap_xy = 0.; m_gap_z = false;
             continue;
         }
         if (!m_gap_open || m_gap_stop) continue;
         switch (m.type) {
         case MoveType::Travel:
             m_gap_xy += m.L_xy;
-            if (m_gap_xy >= stop_xy) {   // a stop with no Z move before the travel: the head travels at layer height
+            if (m_gap_xy >= stop_xy && m_gap_z) {   // stop_travel_counts_z: reached after a Z move (lift, layer change)
+                m_gap_stop = true; ++m_stats.stop_z;
+            } else if (m_gap_xy >= stop_xy) {   // a stop with no Z move before the travel: the head travels at layer height
                 m_gap_stop = true; ++m_stats.stop_travel;
                 if (m_first_bad_gap.empty())
                     m_first_bad_gap = strfmt("travel of %.1f mm at layer height after a run (layer %d, Z %.3f, X %.3f Y %.3f, "
@@ -2115,7 +2146,14 @@ void PelletScrewLaw::find_runs()
                                              m.layer, m.p0[2], m.line + 1);
             }
             break;
-        case MoveType::ZMove:   m_gap_stop = true; ++m_stats.stop_z; break;
+        case MoveType::ZMove:
+            if (m_lp.mach.stop_travel_counts_z) {   // a Z travel is a stop only through its length, as an XY travel
+                m_gap_xy += m.L_xy + std::abs(m.p1[2] - m.p0[2]);
+                m_gap_z = true;
+                if (m_gap_xy < stop_xy) break;
+            }
+            m_gap_stop = true; ++m_stats.stop_z;
+            break;
         case MoveType::Dwell:   m_gap_stop = true; ++m_stats.stop_dwell; break;
         case MoveType::Retract: m_gap_stop = true; ++m_stats.stop_retract; break;
         default: break;
@@ -3547,6 +3585,34 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
     // is; the layer that starts it gets the restart only, the layer that ends it the END only (cut to the layer if longer).
     if (run.open_start && run.open_end) { lay_plain(o, path, L); return; }
     const bool restart = !run.open_start;
+    // ---- END speed: v_end is the speed of the last mm, but the END covers the last L_end mm (~0.3 s). Where the input is
+    // slower before the last mm (an overhang slowdown before a faster last line) the END laid there ran faster than the
+    // input (an overhang at 20 mm/s laid at ~100 mm/s) and its taper started from a screw flow the screw did not have. The
+    // END is designed at the highest speed v whose stretch (the last L_end(v) mm) is nowhere slower than v. L_end grows
+    // with v, so the lowest input speed of the stretch only falls as v rises: the speeds that fit are an interval, found
+    // by bisection. The lowest speed of the v_end stretch always fits (its stretch is inside the first one), but taken
+    // as is it laid a short END at an overhang speed on a full-speed last line (x6 slower than the input at its start).
+    if (!run.open_end) {
+        auto lowest = [&](double vv) {   // lowest input speed over the stretch covered by an END designed at vv
+            double L_e = 0.;
+            end_design(vv, A_e, m_lp.knobs.k_e(vv, A_e, eta, run.layer >= 2), L_e);
+            double lo_v = std::numeric_limits<double>::max();
+            for (size_t k = 0; k < path.P.size(); ++k)
+                if (path.S[k + 1] > L - L_e + 1e-9) lo_v = std::min(lo_v, M[path.P[k]].f / 60.);
+            return lo_v;
+        };
+        const double tol = 1. - mp.tail_speed_tol;
+        const double lo0 = lowest(v_e);
+        if (lo0 < v_e * tol) {
+            double lo = lo0, hi = v_e;   // lo fits, hi does not
+            for (int it = 0; it < 12 && hi - lo > 0.1; ++it) {
+                const double mid = 0.5 * (lo + hi);
+                (lowest(mid) >= mid * tol ? lo : hi) = mid;
+            }
+            v_e = lo;
+            ++m_stats.end_speed_cuts;
+        }
+    }
     // ---- model state at the restart: everything emitted so far timed; the unsettled tail provisional
     time_piece();
     ModelState st = m_st;
@@ -3621,12 +3687,20 @@ void PelletScrewLaw::emit_run(Out &o, const std::vector<ScrewLaw::Move> &M, cons
         // Fallback (only when the loop above did not converge, e.g. 120 mm/s: the restart length is a step function of
         // tail_max, 12 mm per tail segment, and the step-down after the cut overshoots by a few um): cut one tail segment
         // (v * 0.1 s) at a time until it fits. Never reached when the loop converges (C3/C4 outputs unchanged).
-        for (int it = 0; it < 4096 && seg_length(pr.restart) + pr.L_end > L + 1e-6; ++it) {
+        for (int it = 0; !run.open_end && it < 4096 && seg_length(pr.restart) + pr.L_end > L + 1e-6; ++it) {
             tmax -= v * 0.1;
             ++m_stats.tail_fit_fallbacks;
             pr.restart = ScrewLaw::design_restart(v, A, G1c, D2, m_lp, true, tmax, &prm);
         }
-        if (seg_length(pr.restart) + pr.L_end > L + 1e-6)
+        if (seg_length(pr.restart) > L + 1e-6 && run.open_end) {
+            // an open run shorter in this chunk than its restart (a short run before a layer change without a stop, a short
+            // first spiral layer): the restart is cut at the chunk end, as policy B cuts it on a short run, and the run goes
+            // on with the input E/mm in the next chunk (no tail-segment fallback above: the cut replaces it)
+            pr.restart = ScrewLaw::truncate(pr.restart, L, mp.l_stand);
+            pr.L_fast = seg_length(pr.restart);
+            pr.plan = RunPlan::FastTrunc;
+            tmax = L;
+        } else if (seg_length(pr.restart) + pr.L_end > L + 1e-6)
             fail(strfmt("internal: the restart (%.4f mm) + END (%.4f mm) do not fit the run (%.4f mm) at ", seg_length(pr.restart),
                         pr.L_end, L) + loc(), &run);
         tail_max = tmax;
@@ -3927,7 +4001,33 @@ void PelletScrewLaw::begin_object()
     m_layer_z = -1e9;
 }
 
-std::string PelletScrewLaw::process_layer(std::string &&gcode, bool run_continues)
+std::string PelletScrewLaw::process_layer(std::string &&gcode, bool run_continues, bool more_layers)
+{
+    if (!m_lp.mach.stop_travel_counts_z)
+        return process_chunk(std::move(gcode), run_continues);
+    // The chunk processed now ends at the first extrusion of this layer: it holds the last run of the previous layer and
+    // the whole gap after it (layer change, travel), so find_runs decides on the real gap. The text from that extrusion on
+    // is the start of the next chunk; the first line held always extrudes, so the run is left open (run_continues) unless
+    // the gap had a stop.
+    if (!more_layers) {
+        std::string all = std::move(m_hold);
+        m_hold.clear();
+        all += gcode;
+        return process_chunk(std::move(all), run_continues);
+    }
+    const size_t cut = sl_first_extrusion(gcode);
+    if (cut == std::string::npos) {   // no extrusion in this layer: the gap goes on, decided with a later layer
+        m_hold += gcode;
+        return std::string();
+    }
+    std::string part = std::move(m_hold);
+    part.append(gcode, 0, cut);
+    m_hold.assign(gcode, cut, std::string::npos);
+    if (part.empty()) return part;
+    return process_chunk(std::move(part), true);
+}
+
+std::string PelletScrewLaw::process_chunk(std::string &&gcode, bool run_continues)
 {
     ++m_stats.chunks;
     m_run_continues = run_continues;
@@ -3997,6 +4097,7 @@ void PelletScrewLaw::log_stats() const
            << s.accel_lines << " F restores=" << s.f_restores << " pauses=" << s.pauses << " exits=" << s.exits << " (downs " << s.exit_downs << ", lifted input moves " << s.exit_lifted_moves << ") user pauses=" << s.user_pauses << " reverses=" << s.reverses
            << " (pause extended " << s.pause_extended << ") compensated restarts=" << s.comp_applied
            << strfmt(" (%.1f mm3)", s.comp_mm3) << " tail speed cuts=" << s.tail_speed_cuts << " tail fits=" << s.tail_fits << " (fallbacks " << s.tail_fit_fallbacks << ")"
+           << " END speed cuts=" << s.end_speed_cuts
            << " tiny pieces skipped=" << s.tiny_skipped << " fine-XY lines=" << s.fine_xy << " vertex snaps=" << s.vertex_snaps
            << " strappo exits=" << s.strappo << " (helix " << s.strappo_helix << ", vertical " << s.strappo_vertical << ", landed " << s.strappo_landed
            << ", reverse " << s.strappo_reverses << strfmt(" %.1f mm3", s.strappo_reverse_mm3) << " short " << s.strappo_reverse_short

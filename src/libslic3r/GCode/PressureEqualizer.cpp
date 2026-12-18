@@ -111,6 +111,26 @@ PressureEqualizer::PressureEqualizer(const Slic3r::GCodeConfig &config) : m_use_
 #endif
 }
 
+void PressureEqualizer::set_screw_law(float slope, float segment_length, bool external_perimeter_only)
+{
+    m_screw_law = true;
+    m_max_volumetric_extrusion_rate_slope_positive = slope * 60.f * 60.f;
+    m_max_volumetric_extrusion_rate_slope_negative = slope * 60.f * 60.f;
+    m_max_segment_length = segment_length;
+    m_extrusion_rate_smoothing_external_perimeter_only = external_perimeter_only;
+    for (ExtrusionRateSlope &extrusion_rate_slope : m_max_volumetric_extrusion_rate_slopes) {
+        extrusion_rate_slope.negative = m_max_volumetric_extrusion_rate_slope_negative;
+        extrusion_rate_slope.positive = m_max_volumetric_extrusion_rate_slope_positive;
+    }
+    m_max_volumetric_extrusion_rate_slopes[size_t(ExtrusionRole::erIroning)] = { 0.f, 0.f };
+}
+
+void PressureEqualizer::set_screw_law_stops(double stop_travel_mm, bool stop_travel_counts_z)
+{
+    m_law_stop_travel_mm = stop_travel_mm;
+    m_law_stop_counts_z  = stop_travel_counts_z;
+}
+
 void PressureEqualizer::process_layer(const std::string &gcode)
 {
     if (!gcode.empty()) {
@@ -163,7 +183,9 @@ void PressureEqualizer::process_layer(const std::string &gcode)
 
         // now run the pressure equalizer across the segment like a streamroller
         // it operates on a sliding window that moves forward across gcode line by line
-        for (int i = idx_begin_current_extrusion; i < idx_end_current_extrusion; ++i) {
+        // Ginger: <= (idx_end_current_extrusion is the last extruding line, inclusive): with < the last line of every
+        // segment was never limited and kept its input speed after a ramp (an overhang at 20 mm/s, then 119 mm/s)
+        for (int i = idx_begin_current_extrusion; i <= idx_end_current_extrusion; ++i) {
             // feed pressure equalizer past lines, going back to max_look_back_limit (or start of segment)
             const auto start_idx = std::max<long>(idx_begin_current_extrusion, i - max_look_back_limit);
             adjust_volumetric_rate(start_idx, i);
@@ -177,6 +199,30 @@ long PressureEqualizer::advance_segment_beyond_small_gap(const long idx_orig)
 {
     // this should only be run on the last extruding line before a gap
     assert(m_gcode_lines[idx_orig].extruding());
+    if (m_screw_law) {
+        // Ginger: the stops of PelletScrewLaw::find_runs (stop_travel_mm of travel, with stop_travel_counts_z the Z length
+        // added to it, otherwise any Z move; a retraction; a dwell)
+        double gap = 0.;
+        for (long idx = idx_orig + 1; idx < long(m_gcode_lines.size()); ++idx) {
+            const GCodeLine &line = m_gcode_lines[idx];
+            if (line.extruding())
+                return idx;
+            const bool dwell = line.raw_length >= 2 && toupper(line.raw[0]) == 'G' && line.raw[1] == '4' &&
+                               (line.raw[2] == 0 || line.raw[2] == ' ' || line.raw[2] == '\t' || line.raw[2] == ';');
+            if (line.type == GCODELINETYPE_RETRACT || dwell)
+                return idx_orig;
+            gap += line.dist_xy();
+            const double dz = std::abs(line.pos_end[2] - line.pos_start[2]);
+            if (dz > 0.005) {
+                if (!m_law_stop_counts_z)
+                    return idx_orig;
+                gap += dz;
+            }
+            if (gap >= m_law_stop_travel_mm)
+                return idx_orig;
+        }
+        return idx_orig;
+    }
     double distance_traveled = 0.0;
     // start at beginning of gap, advance till extrusion found or gap too big
     for (auto idx_cur_pos = idx_orig + 1; idx_cur_pos < m_gcode_lines.size(); idx_cur_pos++) {

@@ -1954,10 +1954,19 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     if (print.config().spiral_mode.value)
         m_spiral_vase = make_unique<SpiralVase>(print.config());
 
-    // Pellet screw law (Ginger): with the law on, the PressureEqualizer is not created.
-    if (print.config().max_volumetric_extrusion_rate_slope.value > 0 && !PelletScrewLaw::enabled(print.config())) {
+    // Pellet screw law (Ginger): with the law on, the PressureEqualizer runs only with the law's Flow change slope, inside
+    // its runs (the stops are set where the law is created).
+    const bool screw_law_on = PelletScrewLaw::enabled(print.config());
+    const double screw_law_slope = print.config().screw_law_flow_slope.values.empty() ? 0. : print.config().screw_law_flow_slope.get_at(0);
+    if (print.config().max_volumetric_extrusion_rate_slope.value > 0 && !screw_law_on) {
         m_pressure_equalizer = make_unique<PressureEqualizer>(print.config());
         m_enable_extrusion_role_markers = (bool)m_pressure_equalizer;
+    } else if (screw_law_on && screw_law_slope > 0) {
+        m_pressure_equalizer = make_unique<PressureEqualizer>(print.config());
+        m_pressure_equalizer->set_screw_law(float(screw_law_slope),
+                                            float(print.config().max_volumetric_extrusion_rate_slope_segment_length.value),
+                                            print.config().extrusion_rate_smoothing_external_perimeter_only.value);
+        m_enable_extrusion_role_markers = true;
     } else
         m_enable_extrusion_role_markers = false;
 
@@ -2479,6 +2488,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
             // Pellet screw law (Ginger): one law for all the objects, the screw state carries over from one to the next
             std::unique_ptr<PelletScrewLaw> screw_law_seq = PelletScrewLaw::create(print.config());
             m_screw_law_seq = screw_law_seq.get();
+            if (screw_law_seq && m_pressure_equalizer)
+                m_pressure_equalizer->set_screw_law_stops(screw_law_seq->params().mach.stop_travel_mm,
+                                                          screw_law_seq->params().mach.stop_travel_counts_z);
             for (; print_object_instance_sequential_active != print_object_instances_ordering.end(); ++ print_object_instance_sequential_active) {
                 const PrintObject &object = *(*print_object_instance_sequential_active)->print_object;
                 if (&object != prev_object || tool_ordering.first_extruder() != final_extruder_id) {
@@ -2734,12 +2746,25 @@ void GCode::process_layers(
     const std::vector<std::pair<coordf_t, std::vector<LayerToPrint>>>   &layers_to_print,
     GCodeOutputStream                                                   &output_stream)
 {
+    // Pellet screw law (Ginger), MVP stage: post-processing right after the CoolingBuffer, only with
+    // GINGER_SCREW_LAW set (nullptr otherwise: the output is unchanged).
+    std::unique_ptr<PelletScrewLaw> screw_law = PelletScrewLaw::create(print.config());
+    if (screw_law) {
+        if (print.extruders().size() > 1)
+            throw Slic3r::RuntimeError("Pellet screw law: more than one extruder is used; the law models a single screw. "
+                                       "Print with one filament or disable Filament > Screw law.");
+        if (m_pressure_equalizer)
+            m_pressure_equalizer->set_screw_law_stops(screw_law->params().mach.stop_travel_mm, screw_law->params().mach.stop_travel_counts_z);
+    }
+    // machine.stop_travel_counts_z: the law holds the end of each layer until the next one; a NOP layer at the end
+    // releases the last one
+    const bool law_hold = screw_law && screw_law->params().mach.stop_travel_counts_z;
     // The pipeline is variable: The vase mode filter is optional.
     size_t layer_to_print_idx = 0;
     const auto generator = tbb::make_filter<void, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print, &layer_to_print_idx](tbb::flow_control& fc) -> LayerResult {
+        [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print, &layer_to_print_idx, law_hold](tbb::flow_control& fc) -> LayerResult {
             if (layer_to_print_idx >= layers_to_print.size()) {
-                if (layer_to_print_idx == layers_to_print.size() + (m_pressure_equalizer ? 1 : 0)) {
+                if (layer_to_print_idx == layers_to_print.size() + (m_pressure_equalizer ? 1 : 0) + (law_hold ? 1 : 0)) {
                     fc.stop();
                     return {};
                 } else {
@@ -2780,23 +2805,15 @@ void GCode::process_layers(
             GCodeSPProfile::Scope sp_prof_pe(GCodeSPProfile::phPressureEq);
             return pressure_equalizer->process_layer(std::move(in));
         });
-    // Pellet screw law (Ginger), MVP stage: post-processing right after the CoolingBuffer, only with
-    // GINGER_SCREW_LAW set (nullptr otherwise: the output is unchanged).
-    std::unique_ptr<PelletScrewLaw> screw_law = PelletScrewLaw::create(print.config());
-    if (screw_law) {
-        if (print.extruders().size() > 1)
-            throw Slic3r::RuntimeError("Pellet screw law: more than one extruder is used; the law models a single screw. "
-                                       "Print with one filament or disable Filament > Screw law.");
-    }
     const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get(), law = screw_law.get(), &layers_to_print](LayerResult in) -> std::string {
+        [&cooling_buffer = *this->m_cooling_buffer.get(), law = screw_law.get(), law_hold, &layers_to_print](LayerResult in) -> std::string {
             GCodeSPProfile::Scope sp_prof_cool(GCodeSPProfile::phCooling);
         	if (in.nop_layer_result)
-                return in.gcode;
+                return law_hold ? law->process_layer(std::string(), false, false) : in.gcode;   // the law's held end of the print
             std::string out = cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
             // a spiral vase layer that is not the last goes on in the next layer without a stop: one run for the law
             if (law != nullptr)
-                out = law->process_layer(std::move(out), in.spiral_vase_enable && in.layer_id + 1 < layers_to_print.size());
+                out = law->process_layer(std::move(out), in.spiral_vase_enable && in.layer_id + 1 < layers_to_print.size(), law_hold);
             return out;
         });
     const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
@@ -2856,12 +2873,15 @@ void GCode::process_layers(
     // BBS
     const bool                               prime_extruder)
 {
+    // Pellet screw law (Ginger), machine.stop_travel_counts_z: the law holds the end of each layer until the next one;
+    // a NOP layer at the end releases the last one
+    const bool law_hold = m_screw_law_seq != nullptr && m_screw_law_seq->params().mach.stop_travel_counts_z;
     // The pipeline is variable: The vase mode filter is optional.
     size_t layer_to_print_idx = 0;
     const auto generator = tbb::make_filter<void, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &tool_ordering, &layers_to_print, &layer_to_print_idx, single_object_idx, prime_extruder](tbb::flow_control& fc) -> LayerResult {
+        [this, &print, &tool_ordering, &layers_to_print, &layer_to_print_idx, single_object_idx, prime_extruder, law_hold](tbb::flow_control& fc) -> LayerResult {
             if (layer_to_print_idx >= layers_to_print.size()) {
-                if (layer_to_print_idx == layers_to_print.size() + (m_pressure_equalizer ? 1 : 0)) {
+                if (layer_to_print_idx == layers_to_print.size() + (m_pressure_equalizer ? 1 : 0) + (law_hold ? 1 : 0)) {
                     fc.stop();
                     return {};
                 } else {
@@ -2899,14 +2919,14 @@ void GCode::process_layers(
             return pressure_equalizer->process_layer(std::move(in));
         });
     const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get(), law = m_screw_law_seq, &layers_to_print](LayerResult in)->std::string {
+        [&cooling_buffer = *this->m_cooling_buffer.get(), law = m_screw_law_seq, law_hold, &layers_to_print](LayerResult in)->std::string {
             if (in.nop_layer_result)
-                return in.gcode;
+                return law_hold ? law->process_layer(std::string(), false, false) : in.gcode;   // the law's held end of the object
             GCodeSPProfile::Scope sp_prof_cool(GCodeSPProfile::phCooling);
             // Pellet screw law (Ginger): as in the by-layer pipeline, one law across the objects (_do_export)
             if (law != nullptr)
                 return law->process_layer(cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush),
-                                          in.spiral_vase_enable && in.layer_id + 1 < layers_to_print.size());
+                                          in.spiral_vase_enable && in.layer_id + 1 < layers_to_print.size(), law_hold);
             return cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
         });
     const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
@@ -4162,8 +4182,13 @@ LayerResult GCode::process_layer(
                 return r->has_extrusions() && r->region().config().enable_overhang_speed;
             });
             if (enable_overhang_speed) {
+                // Ginger: one support per object layer, the strictest asked by its regions
+                OverhangMeasuredOn wall_support = omoOutline;
+                for (const LayerRegion *r : regions)
+                    if (r->has_extrusions() && r->region().config().enable_overhang_speed)
+                        wall_support = std::max(wall_support, r->region().config().overhang_measured_on.value);
                 m_extrusion_quality_estimator.prepare_for_new_layer(layer_to_print.original_object,
-                                                                    layer_to_print.object_layer);
+                                                                    layer_to_print.object_layer, wall_support);
             }
         }
     }
@@ -8138,6 +8163,8 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             }
             
             ConfigOptionPercents         overhang_overlap_levels({90, 75, 50, 25, 13, 0});
+            // Ginger: walls measured against what the layer below printed, bridges against its outline
+            const bool use_wall_support = is_perimeter(path.role()) && m_config.overhang_measured_on.value != omoOutline;
 
             if (m_config.slowdown_for_curled_perimeters){
                 ConfigOptionFloatsOrPercents dynamic_overhang_speeds(
@@ -8159,7 +8186,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                          FloatOrPercent{m_config.get_abs_value("overhang_4_4_speed", ref_speed) * 100 / ref_speed, true}});
 
                 new_points = m_extrusion_quality_estimator.estimate_extrusion_quality(path, overhang_overlap_levels, dynamic_overhang_speeds,
-                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters);
+                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters, use_wall_support);
         	}else{
                 ConfigOptionFloatsOrPercents dynamic_overhang_speeds(
                                                                      {FloatOrPercent{100, true},
@@ -8178,7 +8205,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                      FloatOrPercent{m_config.get_abs_value("bridge_speed") * 100 / ref_speed, true}});
 
                 new_points = m_extrusion_quality_estimator.estimate_extrusion_quality(path, overhang_overlap_levels, dynamic_overhang_speeds,
-                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters);
+                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters, use_wall_support);
             }
             variable_speed = std::any_of(new_points.begin(), new_points.end(),
                                          [speed](const ProcessedPoint &p) { return fabs(double(p.speed) - speed) > 1; }); // Ignore small speed variations (under 1mm/sec)
@@ -8922,8 +8949,14 @@ bool GCode::needs_retraction(const Polyline &travel, ExtrusionRole role, LiftTyp
         lift_type = LiftType::NormalLift;
         // 0.01 mm margin: the stage measures the travel on the G-code coordinates rounded to 3 decimals, so a travel the
         // slicer sees as 2.9999 mm can be 3.000 there (flange V13 2026-11-13: "stop by a travel at layer height (no Z
-        // lift)"). Lifting a little earlier is safe: a Z move is a stop for the stage anyway.
-        return travel.length() >= scale_(PelletScrewLaw::active_stop_travel_mm() - 0.01);
+        // lift)"). Lifting a little earlier is safe: a Z move is a stop for the stage anyway (with stop_travel_counts_z
+        // the lift adds z_hop to the gap the stage measures, so it is one there too).
+        // stop_travel_counts_z: the layer change Z goes with the first travel of the layer (travel_to_xyz) and the stage
+        // adds it to the gap, so it is added here too.
+        double travel_len = travel.length();
+        if (PelletScrewLaw::active_stop_travel_counts_z() && m_need_change_layer_lift_z)
+            travel_len += scale_(m_last_height);
+        return travel_len >= scale_(PelletScrewLaw::active_stop_travel_mm() - 0.01);
     }
     if (travel.length() < scale_(EXTRUDER_CONFIG(retraction_minimum_travel))) {
         // skip retraction if the move is shorter than the configured threshold

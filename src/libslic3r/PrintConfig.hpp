@@ -216,6 +216,14 @@ enum GapFillTarget {
      gftEverywhere, gftTopBottom, gftNowhere
  };
 
+// Ginger: what the overhang of a wall is measured on. Ordered from the most to the least lenient: when the regions
+// of one layer disagree, the layer is measured with the highest value.
+enum OverhangMeasuredOn {
+    omoOutline,     // the slice outline of the layer below (Orca): a wall leaning into the part is never an overhang
+    omoAllLines,    // the beads printed on the layer below, sparse infill included
+    omoWallsSolid,  // the walls and the solid infill printed on the layer below
+};
+
 
 enum LiftType {
     NormalLift,
@@ -479,6 +487,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CounterboreHoleBridgingOption)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(PrintHostType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(WipeTowerWallType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(PerimeterGeneratorType)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(OverhangMeasuredOn)
 
 #undef CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS
 
@@ -1067,6 +1076,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloatOrPercent,       overhang_2_4_speed))
     ((ConfigOptionFloatOrPercent,       overhang_3_4_speed))
     ((ConfigOptionFloatOrPercent,       overhang_4_4_speed))
+    // Ginger
+    ((ConfigOptionEnum<OverhangMeasuredOn>, overhang_measured_on))
     ((ConfigOptionBool,                 only_one_wall_top))
 
     //SoftFever
@@ -1386,6 +1397,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloats,             screw_law_coast_scale))
     ((ConfigOptionFloats,             screw_law_anchor))
     ((ConfigOptionFloats,             screw_law_short_run_min_speed))
+    ((ConfigOptionFloats,             screw_law_flow_slope))
     ((ConfigOptionStrings,            screw_law_parameters))
     ((ConfigOptionBool,               spiral_mode))
     ((ConfigOptionBool,               spiral_mode_smooth))

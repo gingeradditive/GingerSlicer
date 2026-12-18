@@ -28,6 +28,11 @@ public:
     // The last LayerResult must be LayerResult::make_nop_layer_result() because it always returns GCode for the previous layer.
     // When process_layer is called for the first layer, then LayerResult::make_nop_layer_result() is returned.
     LayerResult process_layer(LayerResult &&input);
+
+    // Ginger: pellet screw law. Its Flow change slope replaces Orca's slope (which the law forces to 0), and a continuous
+    // segment ends where the law stops the screw: the law's restart and end stay the only transitions across a stop.
+    void set_screw_law(float slope, float segment_length, bool external_perimeter_only);
+    void set_screw_law_stops(double stop_travel_mm, bool stop_travel_counts_z);
 private:
 
     void process_layer(const std::string &gcode);
@@ -86,6 +91,11 @@ private:
     
     // Apply ERS only on external perimeters and overhangs
     bool                           m_extrusion_rate_smoothing_external_perimeter_only;
+
+    // Ginger: pellet screw law stops (set_screw_law_stops)
+    bool                            m_screw_law             = false;
+    double                          m_law_stop_travel_mm    = 3.;
+    bool                            m_law_stop_counts_z     = false;
 
     // Indicate if extrude set speed block was opened using the tag ";_EXTRUDE_SET_SPEED"
     // or not (not opened, or it was closed using the tag ";_EXTRUDE_END").
