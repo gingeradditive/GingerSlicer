@@ -1,5 +1,6 @@
 #include "Model.hpp"
 #include "Print.hpp"
+#include "GCode/PelletScrewLaw.hpp"
 
 #include <boost/log/trivial.hpp>
 #include <cfloat>
@@ -1112,6 +1113,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", i=%1%, key=%2%")%i %changed_keys[i];
         }
     }
+    // Ginger: with the pellet screw law on, the settings it replaces (retraction, wipe, lift, scarf seam, ironing, PA,
+    // Orca ERS) are forced here, before any diff, so that the whole print - objects and regions included - uses them.
+    m_screw_law_takeover = PelletScrewLaw::takeover(new_full_config);
     const ConfigOption* enable_support_option = new_full_config.option("enable_support");
     if (enable_support_option && enable_support_option->getBool())
         m_support_used = true;

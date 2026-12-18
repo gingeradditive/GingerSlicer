@@ -1,5 +1,5 @@
 #pragma once
-// Ginger single-path wall rib connectors (single_path_wall_ribs).
+// Ginger single-path wall rib connectors (wall_ribs).
 //
 // Merges the wall loops of one island (outer wall + hole walls, given as their centerline
 // polygons) into ONE closed extrusion walk by inserting a "rib" at the closest approach of
@@ -130,6 +130,10 @@ struct WallRibParams
     // (wall continuity, obstacles) and answers; accepted links are reported in founded_links
     // and the caller materializes the buttresses afterwards. Empty = no foundations possible.
     std::function<bool(const Point &, const Point &)> can_found;
+    // Ginger (2026-09-04): veto geometrico sul link (a, b): il rib deve stare dentro la sezione
+    // del pezzo a questo layer. Senza, un rib fra due loop della stessa isola poteva attraversare
+    // una concavita' (aria fra due lobi della figura) e la fondazione lo seguiva nel vuoto.
+    std::function<bool(const Point &, const Point &)> link_allowed;
     // Optional diagnostic counters (filled, never read, by plan_wall_ribs).
     WallRibStats *stats { nullptr };
 };

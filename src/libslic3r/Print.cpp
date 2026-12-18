@@ -1,3 +1,4 @@
+#include <chrono>
 #include "Config.hpp"
 #include "Exception.hpp"
 #include "Print.hpp"
@@ -14,6 +15,7 @@
 #include "GCode.hpp"
 #include "GCode/WipeTower.hpp"
 #include "GCode/WipeTower2.hpp"
+#include "GCode/PelletScrewLaw.hpp"
 #include "Utils.hpp"
 #include "PrintConfig.hpp"
 #include "Model.hpp"
@@ -93,6 +95,14 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "overhang_fan_speed",
         "overhang_fan_threshold",
         "slow_down_for_layer_cooling",
+        // Ginger: pellet screw law (a G-code post-processing stage)
+        "screw_law_enable",
+        "screw_law_restart_scale",
+        "screw_law_coast_scale",
+        "screw_law_anchor",
+        "screw_law_short_run_min_speed",
+        "screw_law_flow_slope",
+        "screw_law_parameters",
         "default_acceleration",
         "deretraction_speed",
         "close_fan_the_first_x_layers",
@@ -1173,6 +1183,23 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
         }
     }
 
+    // Ginger: pellet screw law (GCode/PelletScrewLaw). Only the settings the law is structurally incompatible with are
+    // errors here (with a link to the option); the ones it replaces (retraction, wipe, lift, scarf seam, ironing, PA,
+    // Orca ERS) are forced by PelletScrewLaw::takeover() in Print::apply (the stage repeats the checks at the export).
+    if (PelletScrewLaw::enabled(m_config)) {
+        auto law = [](const std::string &msg, const std::string &opt_key) {
+            return StringObjectException{ std::string(L("Pellet screw law")) + ": " + msg, nullptr, opt_key };
+        };
+        if (extruders.size() > 1)
+            return law(L("only one filament can be used: the law models a single screw."), "");
+        if (m_config.enable_prime_tower)
+            return law(L("the prime tower is not supported."), "enable_prime_tower");
+        if (m_config.enable_arc_fitting)
+            return law(L("arc fitting must be off (the law lays its pieces along straight moves)."), "enable_arc_fitting");
+        if (!m_config.use_relative_e_distances)
+            return law(L("relative E distances are required."), "use_relative_e_distances");
+    }
+
     // Cache of layer height profiles for checking:
     // 1) Whether all layers are synchronized if printing with wipe tower and / or unsynchronized supports.
     // 2) Whether layer height is constant for Organic supports.
@@ -1881,8 +1908,49 @@ std::map<ObjectID, unsigned int> getObjectExtruderMap(const Print& print) {
 }
 
 // Slicing process, running at a background thread.
+// Ginger (2026-09-09, GINGER_SP_PROFILE=1): [SPPHASE] = tempo di parete delle fasi di
+// Print::process(). I cronometri [SPSTAGE] dentro PrintObject coprono solo da dopo lo slice in
+// poi, e sul piatto 3 restavano 7 s fuori da ogni conto: qui non ne resta nessuno.
+namespace {
+struct PrintPhases {
+    std::vector<std::pair<std::string, double>> totals;
+    static bool enabled() { static const bool on = std::getenv("GINGER_SP_PROFILE") != nullptr; return on; }
+    static PrintPhases &get() { static PrintPhases p; return p; }
+    void add(const char *name, double dt) {
+        auto it = std::find_if(totals.begin(), totals.end(), [name](const auto &e) { return e.first == name; });
+        if (it == totals.end()) totals.emplace_back(name, dt);
+        else                    it->second += dt;
+    }
+    void dump() {
+        double tot = 0.;
+        for (const auto &e : totals) tot += e.second;
+        fprintf(stderr, "[SPPHASE] ============ fasi di Print::process ============\n");
+        for (const auto &e : totals)
+            fprintf(stderr, "[SPPHASE] %-28s %8.2f s\n", e.first.c_str(), e.second);
+        fprintf(stderr, "[SPPHASE] totale %.2f s\n", tot);
+        totals.clear();
+    }
+};
+struct PrintPhaseScope {
+    const char *name; std::chrono::steady_clock::time_point t0; bool on;
+    explicit PrintPhaseScope(const char *n) : name(n), on(PrintPhases::enabled()) { if (on) t0 = std::chrono::steady_clock::now(); }
+    ~PrintPhaseScope() { if (on) PrintPhases::get().add(name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); }
+};
+// Dichiarato per primo in process(), distrutto per ultimo: somma il totale e stampa.
+struct PrintPhaseFinal {
+    std::chrono::steady_clock::time_point t0; bool on;
+    PrintPhaseFinal() : on(PrintPhases::enabled()) { if (on) t0 = std::chrono::steady_clock::now(); }
+    ~PrintPhaseFinal() {
+        if (! on) return;
+        PrintPhases::get().add("process() intero", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        PrintPhases::get().dump();
+    }
+};
+} // namespace
+
 void Print::process(long long *time_cost_with_cache, bool use_cache)
 {
+    PrintPhaseFinal sp_phase_total;
     long long start_time = 0, end_time = 0;
     if (time_cost_with_cache)
         *time_cost_with_cache = 0;
@@ -1995,6 +2063,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     BOOST_LOG_TRIVIAL(info) << "Starting the slicing process." << log_memory_info();
     if (!use_cache) {
         for (PrintObject *obj : m_objects) {
+            PrintPhaseScope sp_phase("slice + perimetri");
             if (need_slicing_objects.count(obj) != 0) {
                 obj->make_perimeters();
             }
@@ -2006,6 +2075,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             }
         }
         for (PrintObject *obj : m_objects) {
+            PrintPhaseScope sp_phase("estimate_curled");
             if (need_slicing_objects.count(obj) != 0) {
                 obj->estimate_curled_extrusions();
             }
@@ -2015,6 +2085,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             }
         }
         for (PrintObject *obj : m_objects) {
+            PrintPhaseScope sp_phase("prepare_infill + infill");
             if (need_slicing_objects.count(obj) != 0) {
                 obj->infill();
             }
@@ -2026,6 +2097,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             }
         }
         for (PrintObject *obj : m_objects) {
+            PrintPhaseScope sp_phase("ironing");
             if (need_slicing_objects.count(obj) != 0) {
                 obj->ironing();
             }
@@ -2035,6 +2107,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             }
         }
 
+        PrintPhaseScope sp_phase_sup("support (parallelo)");
         tbb::parallel_for(tbb::blocked_range<int>(0, int(m_objects.size())),
             [this, need_slicing_objects](const tbb::blocked_range<int>& range) {
                 for (int i = range.begin(); i < range.end(); i++) {
@@ -2051,6 +2124,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         );
 
         for (PrintObject* obj : m_objects) {
+            PrintPhaseScope sp_phase("detect_overhangs_for_lift");
             if (need_slicing_objects.count(obj) != 0) {
                 obj->detect_overhangs_for_lift();
             }
@@ -2097,6 +2171,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         }
     }
 
+    { PrintPhaseScope sp_phase("wipe tower");
     if (this->set_started(psWipeTower)) {
         m_wipe_tower_data.clear();
         m_tool_ordering.clear();
@@ -2110,6 +2185,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         }
         this->set_done(psWipeTower);
     }
+    }
+    PrintPhaseScope sp_phase_skirt("skirt & brim + resto");
     if (this->set_started(psSkirtBrim)) {
         this->set_status(70, L("Generating skirt & brim"));
 
@@ -3221,6 +3298,7 @@ const std::string PrintStatistics::TotalFilamentUsedWipeTowerValueMask = "; tota
 #define JSON_EXTRUSION_POLYLINE                "polyline"
 #define JSON_EXTRUSION_MM3_PER_MM              "mm3_per_mm"
 #define JSON_EXTRUSION_WIDTH                   "width"
+#define JSON_EXTRUSION_WIDTHS                  "widths"   // Ginger: larghezza per segmento (cordoni Arachne)
 #define JSON_EXTRUSION_HEIGHT                  "height"
 #define JSON_EXTRUSION_ROLE                    "role"
 #define JSON_EXTRUSION_NO_EXTRUSION            "no_extrusion"
@@ -3314,6 +3392,8 @@ static void to_json(json& j, const ExtrusionPath& extrusion_path) {
     j[JSON_EXTRUSION_POLYLINE] = extrusion_path.polyline;
     j[JSON_EXTRUSION_MM3_PER_MM] = extrusion_path.mm3_per_mm;
     j[JSON_EXTRUSION_WIDTH] = extrusion_path.width;
+    if (! extrusion_path.widths.empty())
+        j[JSON_EXTRUSION_WIDTHS] = extrusion_path.widths;
     j[JSON_EXTRUSION_HEIGHT] = extrusion_path.height;
     j[JSON_EXTRUSION_ROLE] = extrusion_path.role();
     j[JSON_EXTRUSION_NO_EXTRUSION] = extrusion_path.is_force_no_extrusion();
@@ -3590,6 +3670,8 @@ static void from_json(const json& j, ExtrusionPath& extrusion_path) {
     extrusion_path.polyline               =    j[JSON_EXTRUSION_POLYLINE];
     extrusion_path.mm3_per_mm             =    j[JSON_EXTRUSION_MM3_PER_MM];
     extrusion_path.width                  =    j[JSON_EXTRUSION_WIDTH];
+    if (j.contains(JSON_EXTRUSION_WIDTHS))
+        extrusion_path.widths = j[JSON_EXTRUSION_WIDTHS].get<std::vector<float>>();
     extrusion_path.height                 =    j[JSON_EXTRUSION_HEIGHT];
     extrusion_path.set_extrusion_role(j[JSON_EXTRUSION_ROLE]);
     extrusion_path.set_force_no_extrusion(j[JSON_EXTRUSION_NO_EXTRUSION]);

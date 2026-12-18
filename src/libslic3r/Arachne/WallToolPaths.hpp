@@ -20,17 +20,37 @@ inline coord_t    meshfix_maximum_resolution() { return scaled<coord_t>(0.5); }
 inline coord_t    meshfix_maximum_deviation() { return scaled<coord_t>(0.025); }
 inline coord_t    meshfix_maximum_extrusion_area_deviation() { return scaled<coord_t>(2.); }
 
+// Ginger (2026-10-03): valori di default su tutti i campi. I riempimenti concentrici (FillConcentric,
+// FillConcentricInternal) costruiscono i parametri a mano e non impostavano min_length_factor ne'
+// is_top_or_bottom_layer: removeSmallLines leggeva memoria non inizializzata e poteva buttare i cordoni
+// dispari aperti di qualsiasi lunghezza - la linea centrale delle strisce strette spariva (Bar Stool: zone da
+// 26 mm2 con 1.6 mm di cordone), e in modo non deterministico.
 class WallToolPathsParams
 {
 public:
-    float   min_bead_width;
-    float   min_feature_size;
-    float   min_length_factor;
-    float   wall_transition_length;
-    float   wall_transition_angle;
-    float   wall_transition_filter_deviation;
-    int     wall_distribution_count;
-    bool    is_top_or_bottom_layer;
+    float   min_bead_width                   { 0.f };
+    float   min_feature_size                 { 0.f };
+    float   min_length_factor                { 0.5f };
+    float   wall_transition_length           { 0.f };
+    float   wall_transition_angle            { 10.f };
+    float   wall_transition_filter_deviation { 0.f };
+    int     wall_distribution_count          { 1 };
+    bool    is_top_or_bottom_layer           { false };
+    // Ginger (2026-10-06): soglie di parita' imposte dal chiamante (< 0 = calcolate da min_bead_width come in
+    // Cura/Orca). split: con un numero dispari di cordoni, oltre quale resto il cordone di mezzo si divide in due;
+    // add: con un numero pari, oltre quale resto se ne aggiunge uno in mezzo.
+    float   split_middle_threshold           { -1.f };
+    float   add_middle_threshold             { -1.f };
+    // Ginger (2026-10-09): > 0 = numero di cordoni sempre PARI (EvenBeadingStrategy) per il concentrico connesso.
+    // Larghezze di ESTRUSIONE in mm (convertite in passo qui): cordone variabile in [min_bead_width,
+    // even_max_bead_width], i due cordoni di una striscia stretta fino a even_min_pair_width; il resto va a una
+    // banda centrale di even_band cordoni, gli anelli esterni restano al passo nominale.
+    float   even_max_bead_width              { -1.f };
+    float   even_min_pair_width              { -1.f };
+    int     even_band                        { 6 };
+    // Ginger: true = the single beads of the local maxima are not emitted as small circles but returned by
+    // getLocalMaxima() (position, width), for a caller that covers those spots inside its own path.
+    bool    local_maxima_as_points           { false };
 };
 
 WallToolPathsParams make_paths_params(const int layer_id, const PrintObjectConfig &print_object_config, const PrintConfig &print_config);
@@ -59,6 +79,9 @@ public:
      * \return a reference to the toolpaths
      */
     const std::vector<VariableWidthLines> &getToolPaths();
+
+    // Ginger: the local maxima kept as points (WallToolPathsParams::local_maxima_as_points), generated if needed.
+    const std::vector<std::pair<Point, coord_t>> &getLocalMaxima();
 
     /*!
      * Compute the inner contour of the walls. This contour indicates where the walled area ends and its infill begins.
@@ -136,6 +159,7 @@ private:
     bool toolpaths_generated; //<! Are the toolpaths generated
     std::vector<VariableWidthLines> toolpaths; //<! The generated toolpaths
     Polygons inner_contour;  //<! The inner contour of the generated toolpaths
+    std::vector<std::pair<Point, coord_t>> local_maxima; // Ginger: see WallToolPathsParams::local_maxima_as_points
     const WallToolPathsParams m_params;
 };
 

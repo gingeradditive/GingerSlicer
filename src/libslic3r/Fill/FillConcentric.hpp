@@ -5,6 +5,10 @@
 
 namespace Slic3r {
 
+// residuo al centro di un top concentrico (FillConcentric.cpp, find_concentric_centers / insert_center_hairpins)
+// dot_width > 0: a local maximum of Arachne (its single bead, kept as a point), printed as that bead if no hairpin fits
+struct ConcentricCenter { Vec2d c; Points contour; coord_t dot_width { 0 }; };
+
 class FillConcentric : public Fill
 {
 public:
@@ -13,6 +17,8 @@ public:
 
 protected:
     Fill* clone() const override { return new FillConcentric(*this); };
+    // Ginger: con connect la fusione degli anelli si fa sulla SUPERFICIE, non sul pezzo (vedi il .cpp)
+    ThickPolylines fill_surface_arachne(const Surface *surface, const FillParams &params) override;
 	void _fill_surface_single(
 	    const FillParams                &params, 
 	    unsigned int                     thickness_layers,
@@ -34,6 +40,12 @@ protected:
     // end), so proximity routing chains them at ~one ring spacing; the fixed stored order instead
     // bounced across the surface (measured 15 hops of 20-100mm on one top layer of the real part).
     bool reversible_when_connected() const override { return true; }
+
+private:
+    // fill_surface_arachne su una superficie divisa in piu' pezzi: i pezzi non si fondono da soli, raccolgono i loro
+    // centri e la fusione (con le anse) la fa la superficie
+    bool                          m_defer_splice = false;
+    std::vector<ConcentricCenter> m_deferred_centers;
 };
 
 } // namespace Slic3r

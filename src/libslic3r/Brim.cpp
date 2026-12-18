@@ -1644,8 +1644,12 @@ Polygons tryExPolygonOffset(const ExPolygons islandAreaEx, const Print& print)
     }
     return loops;
 }
+// Fill/FillBase.cpp: fuses closed rings into one closed path (two links one bead apart, links kept inside `island`)
+void single_path_splice_loops(Polylines &loops, double max_link_distance, double stagger, const Polygons *island, bool barrier_only);
+
 //BBS: a function creates the ExtrusionEntityCollection from the brim area defined by ExPolygons
-ExtrusionEntityCollection makeBrimInfill(const ExPolygons& singleBrimArea, const Print& print, const Polygons& islands_area) {
+ExtrusionEntityCollection makeBrimInfill(const ExPolygons& singleBrimArea, const Print& print, const Polygons& islands_area,
+                                         bool connect = false, double min_length = 0.) {
     Polygons        loops = tryExPolygonOffset(singleBrimArea, print);
     Flow  flow = print.brim_flow();
     loops = union_pt_chained_outside_in(loops);
@@ -1674,6 +1678,20 @@ ExtrusionEntityCollection makeBrimInfill(const ExPolygons& singleBrimArea, const
     // Flip orientation of open polylines to minimize travel distance.
     optimize_polylines_by_reversing(&all_loops);
     all_loops = connect_brim_lines(std::move(all_loops), offset(singleBrimArea, float(SCALED_EPSILON)), float(flow.scaled_spacing()) * 2.f);
+
+    // Ginger: Connect brim fuses the rings of each brim island like the concentric top / bottom
+    // (FillConcentric splice_concentric_rings): the island is the brim area grown by half a line, so
+    // the links stay inside the brim and separate brim islands stay separate paths.
+    if (connect) {
+        const Polygons island = offset(singleBrimArea, 0.5f * float(flow.scaled_spacing()));
+        single_path_splice_loops(all_loops, scale_(1.5 * flow.spacing()), scale_(flow.spacing()), &island, false);
+    }
+    // Ginger: Brim minimum length drops the short pieces (after the fusion, so only what would still
+    // print as a separate path): a stop and a restart each, too short to stick to the bed.
+    if (min_length > 0.)
+        all_loops.erase(std::remove_if(all_loops.begin(), all_loops.end(),
+                                       [l = scale_(min_length)](const Polyline &pl) { return pl.length() < l; }),
+                        all_loops.end());
 
     //BBS: finally apply the plate offset which may very large
     auto plate_offset = print.get_plate_origin();
@@ -1740,12 +1758,16 @@ void make_brim(const Print& print, PrintTryCancel try_cancel, Polygons& islands_
 
     for (auto iter = brimAreaMap.begin(); iter != brimAreaMap.end(); ++iter) {
         if (!iter->second.empty()) {
-            brimMap.insert(std::make_pair(iter->first, makeBrimInfill(iter->second, print, islands_area)));
+            const PrintObjectConfig &oc = print.get_object(iter->first)->config();
+            brimMap.insert(std::make_pair(iter->first, makeBrimInfill(iter->second, print, islands_area,
+                                                                      oc.brim_connect.value, oc.brim_min_length.value)));
         };
     }
     for (auto iter = supportBrimAreaMap.begin(); iter != supportBrimAreaMap.end(); ++iter) {
         if (!iter->second.empty()) {
-            supportBrimMap.insert(std::make_pair(iter->first, makeBrimInfill(iter->second, print, islands_area)));
+            const PrintObjectConfig &oc = print.get_object(iter->first)->config();
+            supportBrimMap.insert(std::make_pair(iter->first, makeBrimInfill(iter->second, print, islands_area,
+                                                                             oc.brim_connect.value, oc.brim_min_length.value)));
         };
     }
 
