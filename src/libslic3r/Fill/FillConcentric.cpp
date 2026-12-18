@@ -94,9 +94,62 @@ static std::vector<ConcentricCenter> find_concentric_centers(const ThickPolyline
     return out;
 }
 
+// Ginger: the centres Arachne fills with a single bead (local maxima of an odd bead count, generateLocalMaximaSingleBeads).
+// That bead is a separate piece of 1.6-1.7 mm (a 6-point circle of radius w/8, open): the splice cannot join it (a ring
+// joins an open path, two open paths never join), so with connect it either became the open start of the whole top or
+// printed alone after a travel. With connect, Arachne returns these spots as points and they become centres for the hairpin;
+// the zone the bead covers is a disc of one bead width. The ring search does not see all of them: it looks only inside a
+// ring that encloses no other piece, and a 3-bead centre sits inside the outermost ring, which encloses the others.
+static std::vector<ConcentricCenter> concentric_dot_centers(const std::vector<std::pair<Point, coord_t>> &maxima)
+{
+    std::vector<ConcentricCenter> out;
+    for (const auto &[p, width] : maxima) {
+        ConcentricCenter cc;
+        cc.c         = p.cast<double>();
+        cc.dot_width = width;
+        constexpr int n = 12;
+        for (int k = 0; k < n; ++ k) {
+            const double a = 2. * M_PI * k / n;
+            cc.contour.emplace_back((cc.c + 0.5 * double(width) * Vec2d(std::cos(a), std::sin(a))).cast<coord_t>());
+        }
+        out.push_back(std::move(cc));
+    }
+    return out;
+}
+
+// The centres of the ring search come first (a real blob outline): a local maximum inside one of their blobs or within one
+// bead of its centre is the same hole.
+static void add_dot_centers(std::vector<ConcentricCenter> &centers, const std::vector<ConcentricCenter> &dots, coord_t spacing)
+{
+    const size_t found = centers.size();
+    for (const ConcentricCenter &d : dots) {
+        bool same = false;
+        for (size_t i = 0; i < found && ! same; ++ i)
+            same = (centers[i].c - d.c).norm() < double(spacing) || Polygon(centers[i].contour).contains(d.c.cast<coord_t>());
+        if (! same)
+            centers.push_back(d);
+    }
+}
+
+// Arachne's single bead, as generateLocalMaximaSingleBeads makes it: six points on a circle of radius w/8, constant width.
+static ThickPolyline concentric_single_bead(const ConcentricCenter &cc)
+{
+    ThickPolyline tp;
+    const Point   p = cc.c.cast<coord_t>();
+    const coord_t r = cc.dot_width / 8;
+    for (coord_t segment = 0; segment < 6; ++ segment) {
+        const float a = 2.0 * M_PI / 6 * segment;
+        tp.points.emplace_back(p + Point(r * cos(a), r * sin(a)));
+    }
+    tp.width.assign(2 * (tp.points.size() - 1), coordf_t(cc.dot_width));
+    return tp;
+}
+
 static void insert_center_hairpins(ThickPolylines &thick, size_t first, const std::vector<ConcentricCenter> &centers, coord_t spacing)
 {
     const double w = double(spacing);
+    // the local maxima where no hairpin fits keep Arachne's single bead (appended at the end: never a host for a hairpin)
+    std::vector<const ConcentricCenter*> unplaced;
     auto ccw = [](const Vec2d &p, const Vec2d &q, const Vec2d &r) { return (q.x() - p.x()) * (r.y() - p.y()) - (q.y() - p.y()) * (r.x() - p.x()); };
     auto cross = [&](const Vec2d &a1, const Vec2d &a2, const Vec2d &b1, const Vec2d &b2) {
         return ccw(a1, a2, b1) * ccw(a1, a2, b2) < 0. && ccw(b1, b2, a1) * ccw(b1, b2, a2) < 0.;
@@ -112,11 +165,15 @@ static void insert_center_hairpins(ThickPolylines &thick, size_t first, const st
                 const Vec2d pr = s0 + d * t;
                 if ((pr - cc.c).squaredNorm() < bd) { bd = (pr - cc.c).squaredNorm(); ti = int(i); kq = k; q = pr; }
             }
-        if (ti < 0 || std::sqrt(bd) > 3. * w)
+        if (ti < 0 || std::sqrt(bd) > 3. * w) {
+            unplaced.push_back(&cc);
             continue;
+        }
         ThickPolyline &tp = thick[ti];
-        if (tp.width.size() + 2 != 2 * tp.points.size())
+        if (tp.width.size() + 2 != 2 * tp.points.size()) {
+            unplaced.push_back(&cc);
             continue;
+        }
         const bool closed = tp.points.size() > 3 && tp.points.front() == tp.points.back();
         // si prova il varco avanti (st dopo q) e, se non regge, indietro (percorso rovesciato)
         bool done = false;
@@ -224,7 +281,12 @@ static void insert_center_hairpins(ThickPolylines &thick, size_t first, const st
             tp   = std::move(out);
             done = true;
         }
+        if (! done)
+            unplaced.push_back(&cc);
     }
+    for (const ConcentricCenter *cc : unplaced)
+        if (cc->dot_width > 0)
+            thick.emplace_back(concentric_single_bead(*cc));
 }
 
 // Ginger (2026-10-07): la toppa ha un pezzo APERTO (il cordone di mezzo di un numero dispari di cordoni, sull'asse
@@ -568,9 +630,12 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
             // transizioni puo' spianarne di piu' (pizzicature della coppia centrale)
             input_params.wall_transition_filter_deviation = float(0.25 * min_nozzle_diameter * 0.5 * input_params.even_band);
         }
+        // with connect the single beads of the centres become hairpin centres (concentric_dot_centers)
+        input_params.local_maxima_as_points = params.connect_polygons;
         Arachne::WallToolPaths wallToolPaths(polygons, min_spacing, min_spacing, loops_count, 0, params.layer_height, input_params);
 
         std::vector<Arachne::VariableWidthLines>    loops = wallToolPaths.getToolPaths();
+        const std::vector<ConcentricCenter>         dot_centers = concentric_dot_centers(wallToolPaths.getLocalMaxima());
         std::vector<const Arachne::ExtrusionLine*> all_extrusions;
         for (Arachne::VariableWidthLines& loop : loops) {
             if (loop.empty())
@@ -608,6 +673,7 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
         // e verrebbe stampata (verifica 2026-10-07: 13 pezzetti nuovi sul piatto 2, su strati che prima non avevano top).
         ThickPolylines patch_spliced;            // fusione gia' fatta per la toppa (se c'e' stato il confronto)
         bool           patch_spliced_set = false;
+        std::vector<ConcentricCenter> kept_dot_centers = dot_centers; // the single beads of the run kept for the patch
         double patch_len = 0.;
         for (size_t i = firts_poly_idx; i < thick_polylines_out.size(); ++ i)
             patch_len += thick_polylines_out[i].length();
@@ -643,6 +709,7 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
             split_params.split_middle_threshold = std::clamp(float(2. * 0.55 * min_nozzle_diameter / ext_width - 1.), 0.01f, 0.99f);
             Arachne::WallToolPaths split_paths(polygons, min_spacing, min_spacing, loops_count, 0, params.layer_height, split_params);
             std::vector<Arachne::VariableWidthLines> split_loops = split_paths.getToolPaths();
+            const std::vector<ConcentricCenter> split_dot_centers = concentric_dot_centers(split_paths.getLocalMaxima());
             ThickPolylines split_cand;
             Point          split_last(0, 0);
             double         split_minw = std::numeric_limits<double>::max();
@@ -669,8 +736,9 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
             // non si vedeva (Bar Stool piatto 2 z 572.2: misurato -0.6 mm2, nel G-code +7.5)
             // i raccordi scelti da una fusione di PROVA non vanno nell'isteresi del layer sopra: si raccolgono a parte
             // e si registrano solo quelli del candidato tenuto
-            auto spliced = [&](ThickPolylines cand, size_t &pieces, size_t &open, Points &links) {
-                const std::vector<ConcentricCenter> cand_centers = find_concentric_centers(cand, 0, polygons, min_spacing);
+            auto spliced = [&](ThickPolylines cand, const std::vector<ConcentricCenter> &cand_dots, size_t &pieces, size_t &open, Points &links) {
+                std::vector<ConcentricCenter> cand_centers = find_concentric_centers(cand, 0, polygons, min_spacing);
+                add_dot_centers(cand_centers, cand_dots, min_spacing);
                 {
                     struct CaptureGuard {
                         explicit CaptureGuard(Points *dst) { single_path_splice_capture_links(dst); }
@@ -689,7 +757,7 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
             };
             size_t pn = 0, on = 0, ps = 0, os = 0;
             Points links_n, links_s;
-            ThickPolylines spliced_n = spliced(normal_cand, pn, on, links_n);
+            ThickPolylines spliced_n = spliced(normal_cand, dot_centers, pn, on, links_n);
             const double w_nom   = double(min_spacing);
             // i buchi si confrontano in una FINESTRA intorno ai cordoni che le due corse posano in modo DIVERSO (la toppa
             // intera, stool 33 m, costava piu' dello slicing). Non intorno ai soli pezzi aperti: la seconda corsa sposta
@@ -723,7 +791,7 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
             ThickPolylines spliced_s;
             double unc_n = raw_n, unc_s = raw_s;
             if (! pre_reject) {
-                spliced_s = spliced(split_cand, ps, os, links_s);
+                spliced_s = spliced(split_cand, split_dot_centers, ps, os, links_s);
                 std::tie(unc_n, unc_s) = concentric_uncovered_pair(spliced_n, spliced_s, window, w_nom);
             }
             const double narrow  = concentric_narrow_length(split_cand, 0.45 * scaled<double>(min_nozzle_diameter));
@@ -747,6 +815,8 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
             }
             thick_polylines_out.erase(thick_polylines_out.begin() + int(firts_poly_idx), thick_polylines_out.end());
             append(thick_polylines_out, better ? std::move(split_cand) : std::move(normal_cand));
+            if (better)
+                kept_dot_centers = split_dot_centers;
             patch_spliced     = better ? std::move(spliced_s) : std::move(spliced_n);
             // differita: i raccordi li registra la fusione della superficie
             if (! m_defer_splice)
@@ -779,7 +849,9 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
         if (m_defer_splice) {
             // pezzo di una superficie divisa: restano i cordoni (del candidato tenuto) e i loro centri, la fusione e le
             // anse le fa fill_surface_arachne su tutti i pezzi insieme
-            append(m_deferred_centers, find_concentric_centers(thick_polylines_out, firts_poly_idx, polygons, min_spacing));
+            std::vector<ConcentricCenter> piece_centers = find_concentric_centers(thick_polylines_out, firts_poly_idx, polygons, min_spacing);
+            add_dot_centers(piece_centers, kept_dot_centers, min_spacing);
+            append(m_deferred_centers, std::move(piece_centers));
         } else if (patch_spliced_set) {
             // la toppa e' gia' stata fusa (e con l'ansa del centro) nel confronto fra le due corse
             thick_polylines_out.erase(thick_polylines_out.begin() + int(firts_poly_idx), thick_polylines_out.end());
@@ -788,6 +860,7 @@ void FillConcentric::_fill_surface_single(const FillParams& params,
             std::vector<ConcentricCenter> centers;
             if (params.density > 0.9999f)
                 centers = find_concentric_centers(thick_polylines_out, firts_poly_idx, polygons, min_spacing);
+            add_dot_centers(centers, kept_dot_centers, min_spacing);
 
             if (params.connect_polygons)
                 splice_concentric_rings(thick_polylines_out, firts_poly_idx, offset(expolygon, float(min_spacing) / 2.f), this->spacing, min_spacing);

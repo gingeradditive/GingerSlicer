@@ -554,6 +554,8 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
         allowed_filter_deviation,
         wall_transition_length
     );
+    if (m_params.local_maxima_as_points)
+        wall_maker.p_local_maxima = &local_maxima;
     wall_maker.generateToolpaths(toolpaths);
 
     stitchToolPaths(toolpaths, this->bead_width_x);
@@ -722,6 +724,13 @@ const std::vector<VariableWidthLines> &WallToolPaths::getToolPaths()
     if (!toolpaths_generated)
         return generate();
     return toolpaths;
+}
+
+const std::vector<std::pair<Point, coord_t>> &WallToolPaths::getLocalMaxima()
+{
+    if (!toolpaths_generated)
+        generate();
+    return local_maxima;
 }
 
 void WallToolPaths::separateOutInnerContour()

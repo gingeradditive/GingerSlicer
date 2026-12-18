@@ -285,6 +285,21 @@ and the beads crossed; a hairpin in the innermost ring or an extra closed ringle
 changed the geometry the fusion works on and the rings stopped merging (top pieces 59 -> 61 / 72).
 Bar Stool, same 3MF: holes on the last top layers 71.2 -> 1.8 and 65.0 -> 3.8 mm2; closed top loops
 (30/31, 18/43, 16/16), top pieces (69 / 59 / 16) and travel unchanged; double area 394 -> 405 mm2.
+*Arachne's single beads (with connect).* Where the centre has an ODD bead count and no centre line (a local maximum
+of the thickness), Arachne prints its own plug: `generateLocalMaximaSingleBeads`, a 6-point circle of radius w/8,
+open, 1.6-1.7 mm long. Nothing downstream handles it: the stitcher never closes a polyline shorter than 3 stitch
+distances, `removeSmallLines` keeps it (5/8 w long against a w/2 threshold), and the splice joins rings to open paths
+but never two open paths. The first plug of a patch took all the rings (the top came out open, starting at the plug),
+any other printed alone after a travel (D1 test part, layers 189-191: a 5 mm3 piece after an 8-13 mm travel). The
+ring search above does not see every such centre: a 3-bead centre sits inside the outermost ring, which encloses the
+other rings and is never "innermost" (switching the plugs off alone: isolated pieces gone, but +5 mm2 of hole at each
+3-bead centre). With connect, `WallToolPathsParams::local_maxima_as_points` makes Arachne return the plugs as points
+(`getLocalMaxima`); they join the centres of the ring search (`add_dot_centers`, a duplicate within one bead is
+dropped) with a one-bead disc as the blob, and get the hairpin. Where no hairpin fits, Arachne's plug is put back
+(`concentric_single_bead`), so no centre is left worse than before. Without connect nothing changes. D1, plate 1:
+top pieces 83 -> 76, none under 5 mm (6 before); uncovered area within 3 mm of the four centres of layer 190
+1.4-2.5 -> 0-1.3 mm2; the hairpins put 6-8 mm3 more than the plug within 4 mm of a 3-bead centre (fill ratio 1.24 ->
+1.35); print time +1 s, +0.2 g.
 
 **4-flip + Z-bridge (2026-08-28, the current mechanism).** With one gap per vertex (forced:
 a vertex has 1 chord + 2 gaps and even degree needs exactly one) the selection family is

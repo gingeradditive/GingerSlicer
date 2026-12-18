@@ -48,6 +48,9 @@ public:
     float   even_max_bead_width              { -1.f };
     float   even_min_pair_width              { -1.f };
     int     even_band                        { 6 };
+    // Ginger: true = the single beads of the local maxima are not emitted as small circles but returned by
+    // getLocalMaxima() (position, width), for a caller that covers those spots inside its own path.
+    bool    local_maxima_as_points           { false };
 };
 
 WallToolPathsParams make_paths_params(const int layer_id, const PrintObjectConfig &print_object_config, const PrintConfig &print_config);
@@ -76,6 +79,9 @@ public:
      * \return a reference to the toolpaths
      */
     const std::vector<VariableWidthLines> &getToolPaths();
+
+    // Ginger: the local maxima kept as points (WallToolPathsParams::local_maxima_as_points), generated if needed.
+    const std::vector<std::pair<Point, coord_t>> &getLocalMaxima();
 
     /*!
      * Compute the inner contour of the walls. This contour indicates where the walled area ends and its infill begins.
@@ -153,6 +159,7 @@ private:
     bool toolpaths_generated; //<! Are the toolpaths generated
     std::vector<VariableWidthLines> toolpaths; //<! The generated toolpaths
     Polygons inner_contour;  //<! The inner contour of the generated toolpaths
+    std::vector<std::pair<Point, coord_t>> local_maxima; // Ginger: see WallToolPathsParams::local_maxima_as_points
     const WallToolPathsParams m_params;
 };
 

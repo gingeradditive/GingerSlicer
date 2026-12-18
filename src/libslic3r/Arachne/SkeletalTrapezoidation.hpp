@@ -133,6 +133,10 @@ public:
      */
     void generateToolpaths(std::vector<VariableWidthLines> &generated_toolpaths, bool filter_outermost_central_edges = false);
 
+    // Ginger: when set, generateLocalMaximaSingleBeads() stores the position and width of each single bead here
+    // instead of emitting it as a small circle.
+    std::vector<std::pair<Point, coord_t>> *p_local_maxima = nullptr;
+
 #ifdef ARACHNE_DEBUG
     Polygons outline;
 #endif

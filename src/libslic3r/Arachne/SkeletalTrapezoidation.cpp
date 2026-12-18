@@ -2141,6 +2141,10 @@ void SkeletalTrapezoidation::generateLocalMaximaSingleBeads()
         if (beading.bead_widths.size() % 2 == 1 && node.isLocalMaximum(true) && !node.isCentral())
         {
             const size_t inset_index = beading.bead_widths.size() / 2;
+            if (p_local_maxima != nullptr) { // Ginger
+                p_local_maxima->emplace_back(node.p, beading.bead_widths[inset_index]);
+                continue;
+            }
             constexpr bool is_odd = true;
             if (inset_index >= generated_toolpaths.size())
             {
