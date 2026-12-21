@@ -4575,6 +4575,16 @@ void GCodeProcessor::run_post_process()
                 if (it != m_gcode_lines_map.end() && it->first == move.gcode_id)
                     move.gcode_id = it->second;
             }
+
+            // Ginger: anche la riga della violazione di una zona esclusa va riportata al
+            // G-code finale, che ha righe in più (intestazione, M73, ...)
+            if (result.exclusion_violation.has_value()) {
+                const size_t id = result.exclusion_violation->gcode_id;
+                auto found = std::lower_bound(m_gcode_lines_map.begin(), m_gcode_lines_map.end(), id,
+                    [](const std::pair<size_t, size_t>& item, size_t value) { return item.first < value; });
+                if (found != m_gcode_lines_map.end() && found->first == id)
+                    result.exclusion_violation->gcode_id = static_cast<unsigned int>(found->second);
+            }
         }
 
         size_t get_size() const { return m_size; }
