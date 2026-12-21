@@ -399,6 +399,8 @@ public:
 private:
     PrintVolume m_print_volume;
     PrintVolume m_render_volume;
+    // Ginger: zone escluse in coordinate mondo, per scurire la parte di oggetto che ci entra
+    std::vector<BoundingBoxf3> m_exclusion_volumes;
 
     // z range for clipping in shaders
     std::array<float, 2> m_z_range;
@@ -487,6 +489,7 @@ public:
     void set_range(double low, double high) { for (GLVolume *vol : this->volumes) vol->set_range(low, high); }
 
     void set_print_volume(const PrintVolume& print_volume) { m_print_volume = print_volume; }
+    void set_exclusion_volumes(std::vector<BoundingBoxf3> volumes) { m_exclusion_volumes = std::move(volumes); }
 
     void set_z_range(float min_z, float max_z) { m_z_range[0] = min_z; m_z_range[1] = max_z; }
     void set_clipping_plane(const std::array<double, 4>& coeffs) { m_clipping_plane = coeffs; }

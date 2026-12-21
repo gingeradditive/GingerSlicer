@@ -2838,12 +2838,16 @@ void GLCanvas3D::load_gcode_preview(const GCodeProcessorResult& gcode_result, co
         wxGetApp().get_mode(), only_gcode);
     m_gcode_viewer.get_moves_slider()->SetHigherValue(m_gcode_viewer.get_moves_slider()->GetMaxValue());
 
+    // Ginger: zona esclusa, per l'avviso
+    m_exclusion_violation = gcode_result.exclusion_violation;
+
     if (wxGetApp().is_editor()) {
         //BBS: always load shell at preview, do this in load_shells
         //m_gcode_viewer.update_shells_color_by_extruder(m_config);
         _set_warning_notification_if_needed(EWarning::ToolHeightOutside);
         _set_warning_notification_if_needed(EWarning::ToolpathOutside);
         _set_warning_notification_if_needed(EWarning::GCodeConflict);
+        _set_warning_notification_if_needed(EWarning::ToolpathInExclusionVolume);
     }
 
     m_gcode_viewer.refresh(gcode_result, str_tool_colors);
@@ -7267,6 +7271,9 @@ void GLCanvas3D::_render_objects(GLVolumeCollection::ERenderType type, bool with
             );
         }
         }
+        // Ginger: zone escluse del piatto corrente, per lo shader degli oggetti
+        if (wxGetApp().plater() != nullptr)
+            m_volumes.set_exclusion_volumes(wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_exclusion_volumes());
         if (m_requires_check_outside_state) {
             m_volumes.check_outside_state(build_volume, nullptr);
             m_requires_check_outside_state = false;
@@ -9606,10 +9613,15 @@ void GLCanvas3D::_set_warning_notification_if_needed(EWarning warning)
                 }
                 else if (warning == EWarning::GCodeConflict)
                     show = m_gcode_viewer.has_data() && m_gcode_viewer.is_contained_in_bed() && m_gcode_viewer.m_conflict_result.has_value();
+                else if (warning == EWarning::ToolpathInExclusionVolume)
+                    show = m_gcode_viewer.has_data() && m_exclusion_violation.has_value();
             }
         }
     }
 
+    // Ginger: il testo cambia con il G-code, quindi prima si chiude l'avviso precedente
+    if (warning == EWarning::ToolpathInExclusionVolume && show)
+        _set_warning_notification(warning, false);
     _set_warning_notification(warning, show);
 }
 
@@ -9645,6 +9657,21 @@ void GLCanvas3D::_set_warning_notification(EWarning warning, bool state)
     case EWarning::ObjectOutside:      text = _u8L("An object is laid over the plate boundaries."); break;
     case EWarning::ToolHeightOutside:  text = _u8L("A G-code path goes beyond the max print height."); error = ErrorType::SLICING_ERROR; break;
     case EWarning::ToolpathOutside:    text = _u8L("A G-code path goes beyond the plate boundaries."); error = ErrorType::SLICING_ERROR; break;
+    case EWarning::ToolpathInExclusionVolume: {
+        // Ginger: il testo dipende dal G-code; per chiudere l'avviso serve lo stesso testo
+        static std::string prevExclusionText;
+        text  = prevExclusionText;
+        error = ErrorType::SLICING_ERROR;
+        if (!state || !m_exclusion_violation)
+            break;
+        const ExclusionViolation &v = *m_exclusion_violation;
+        text = (boost::format(_u8L("A move ends inside exclusion volume %1% at layer %2% (G-code line %3%: X%4$.2f Y%5$.2f Z%6$.2f); "
+                                   "%7% moves in total. The printer would stop the print there.")) %
+                (v.volume_index + 1) % v.layer_id % v.gcode_id % v.position.x() % v.position.y() % v.position.z() % v.count)
+                   .str();
+        prevExclusionText = text;
+        break;
+    }
     // BBS: remove _u8L() for SLA
     case EWarning::SlaSupportsOutside: text = ("SLA supports outside the print area were detected."); error = ErrorType::PLATER_ERROR; break;
     case EWarning::SomethingNotShown:  text = _u8L("Only the object being edited is visible."); break;

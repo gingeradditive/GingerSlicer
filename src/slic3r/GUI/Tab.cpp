@@ -3823,6 +3823,10 @@ void TabPrinter::build_fff()
         Option option = optgroup->get_option("bed_exclude_area");
         option.opt.full_width = true;
         optgroup->append_single_option_line(option);
+        // Ginger: zone escluse del volume di stampa
+        option = optgroup->get_option("exclusion_volumes");
+        option.opt.full_width = true;
+        optgroup->append_single_option_line(option);
         // optgroup->append_single_option_line("printable_area");
         optgroup->append_single_option_line("printable_height");
         optgroup->append_single_option_line("support_multi_bed_types","bed-types");

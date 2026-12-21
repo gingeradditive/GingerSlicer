@@ -47,6 +47,13 @@ uniform vec2 screen_size;
 
 uniform PrintVolumeDetection print_volume;
 
+// Ginger: zone escluse (parallelepipedi in coordinate mondo); la parte di un oggetto che
+// ci entra si scurisce come quella fuori dal volume di stampa
+#define MAX_EXCLUSION_VOLUMES 8
+uniform int exclusion_volumes_count;
+uniform vec3 exclusion_volumes_min[MAX_EXCLUSION_VOLUMES];
+uniform vec3 exclusion_volumes_max[MAX_EXCLUSION_VOLUMES];
+
 uniform float z_far;
 uniform float z_near;
 
@@ -164,7 +171,14 @@ void main()
 		pv_check_min = vec3(delta_radius, 0.0, world_pos.z - print_volume.z_data.x);
 		pv_check_max = vec3(0.0, 0.0, world_pos.z - print_volume.z_data.y);
 	}
-	color.rgb = (any(lessThan(pv_check_min, ZERO)) || any(greaterThan(pv_check_max, ZERO))) ? mix(color.rgb, ZERO, 0.3333) : color.rgb;
+	bool outside_print_volume = any(lessThan(pv_check_min, ZERO)) || any(greaterThan(pv_check_max, ZERO));
+	for (int i = 0; i < MAX_EXCLUSION_VOLUMES; ++i) {
+		if (i >= exclusion_volumes_count)
+			break;
+		if (all(greaterThan(world_pos.xyz, exclusion_volumes_min[i])) && all(lessThan(world_pos.xyz, exclusion_volumes_max[i])))
+			outside_print_volume = true;
+	}
+	color.rgb = outside_print_volume ? mix(color.rgb, ZERO, 0.3333) : color.rgb;
 
     //BBS: add outline_color
     if (is_outline) {

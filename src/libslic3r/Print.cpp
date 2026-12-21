@@ -2,6 +2,7 @@
 #include "Exception.hpp"
 #include "Print.hpp"
 #include "BoundingBox.hpp"
+#include "ExclusionVolumes.hpp"
 #include "Brim.hpp"
 #include "ClipperUtils.hpp"
 #include "Extruder.hpp"
@@ -85,6 +86,8 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "printable_area",
         //BBS: add bed_exclude_area
         "bed_exclude_area",
+        // Ginger: le zone escluse si controllano sul G-code, basta riprocessarlo
+        "exclusion_volumes",
         "thumbnail_size",
         "before_layer_change_gcode",
         "enable_pressure_advance",
@@ -1124,6 +1127,15 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
 
     if (extruders.empty())
         return { L("No extrusions under current settings.") };
+
+    // Ginger: le zone escluse devono essere scritte correttamente, altrimenti il controllo
+    // sul G-code le ignorerebbe in silenzio.
+    {
+        ExclusionVolumes volumes;
+        std::string      error;
+        if (!parse_exclusion_volumes(m_config.exclusion_volumes.values, volumes, &error))
+            return { (boost::format(L("Invalid exclusion volume %1%")) % error).str(), nullptr, "exclusion_volumes" };
+    }
 
     if (nozzles < 2 && extruders.size() > 1 && m_config.print_sequence != PrintSequence::ByObject) {
         auto ret = check_multi_filament_valid(*this);

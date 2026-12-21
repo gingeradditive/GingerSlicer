@@ -560,6 +560,7 @@ void GCodeProcessorResult::reset() {
     bed_exclude_area = Pointfs();
     //BBS: add toolpath_outside
     toolpath_outside = false;
+    exclusion_violation.reset();
     //BBS: add label_object_enabled
     label_object_enabled = false;
     timelapse_warning_code = 0;
@@ -588,6 +589,7 @@ void GCodeProcessorResult::reset() {
     bed_exclude_area = Pointfs();
     //BBS: add toolpath_outside
     toolpath_outside = false;
+    exclusion_violation.reset();
     //BBS: add label_object_enabled
     label_object_enabled = false;
     long_retraction_when_cut = false;
@@ -789,6 +791,9 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
 
     m_result.printable_height = config.printable_height;
 
+    // Ginger: zone escluse (le stringhe non valide le segnala Print::validate())
+    m_exclusion_volumes = parse_exclusion_volumes(config.exclusion_volumes.values);
+
     const ConfigOptionBool* spiral_vase = config.option<ConfigOptionBool>("spiral_mode");
     if (spiral_vase != nullptr)
         m_detect_layer_based_on_tag = spiral_vase->value;
@@ -835,6 +840,10 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
     const ConfigOptionPoints* bed_exclude_area = config.option<ConfigOptionPoints>("bed_exclude_area");
     if (bed_exclude_area != nullptr)
         m_result.bed_exclude_area = bed_exclude_area->values;
+
+    // Ginger: zone escluse (anche quando si apre un G-code che le ha nella sua config)
+    const ConfigOptionStrings* exclusion_volumes = config.option<ConfigOptionStrings>("exclusion_volumes");
+    m_exclusion_volumes = exclusion_volumes != nullptr ? parse_exclusion_volumes(exclusion_volumes->values) : ExclusionVolumes();
 
     const ConfigOptionString* print_settings_id = config.option<ConfigOptionString>("print_settings_id");
     if (print_settings_id != nullptr)
@@ -4566,6 +4575,16 @@ void GCodeProcessor::run_post_process()
                 if (it != m_gcode_lines_map.end() && it->first == move.gcode_id)
                     move.gcode_id = it->second;
             }
+
+            // Ginger: anche la riga della violazione di una zona esclusa va riportata al
+            // G-code finale, che ha righe in più (intestazione, M73, ...)
+            if (result.exclusion_violation.has_value()) {
+                const size_t id = result.exclusion_violation->gcode_id;
+                auto found = std::lower_bound(m_gcode_lines_map.begin(), m_gcode_lines_map.end(), id,
+                    [](const std::pair<size_t, size_t>& item, size_t value) { return item.first < value; });
+                if (found != m_gcode_lines_map.end() && found->first == id)
+                    result.exclusion_violation->gcode_id = static_cast<unsigned int>(found->second);
+            }
         }
 
         size_t get_size() const { return m_size; }
@@ -4944,8 +4963,47 @@ void GCodeProcessor::run_post_process()
             "Is " + out_path + " locked?" + '\n');
 }
 
+// Ginger: controlla che il movimento appena processato non finisca in una zona esclusa.
+// m_end_position è in coordinate del G-code, cioè macchina: senza offset di piatto ed
+// estrusore, e con la Z vera anche durante il G-code iniziale.
+void GCodeProcessor::check_exclusion_volumes(EMoveType type)
+{
+    if (m_exclusion_volumes.empty())
+        return;
+    // Solo i tipi che corrispondono a un movimento della testa; gli altri (cambio colore,
+    // pausa, cucitura, ...) ripetono l'ultima posizione o non sono movimenti.
+    switch (type) {
+    case EMoveType::Travel:
+    case EMoveType::Extrude:
+    case EMoveType::Retract:
+    case EMoveType::Unretract:
+    case EMoveType::Wipe:
+        break;
+    default:
+        return;
+    }
+
+    const Vec3d position(m_end_position[X], m_end_position[Y], m_end_position[Z]);
+    const int   index = find_exclusion_volume(m_exclusion_volumes, position);
+    if (index < 0)
+        return;
+
+    if (!m_result.exclusion_violation.has_value()) {
+        ExclusionViolation violation;
+        violation.volume_index = index;
+        violation.volume       = m_exclusion_volumes[index];
+        violation.position     = position;
+        violation.gcode_id     = m_line_id;
+        violation.layer_id     = m_layer_id;
+        m_result.exclusion_violation = violation;
+    }
+    ++m_result.exclusion_violation->count;
+}
+
 void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type)
 {
+    check_exclusion_volumes(type);
+
     m_last_line_id = (type == EMoveType::Color_change || type == EMoveType::Pause_Print || type == EMoveType::Custom_GCode) ?
         m_line_id + 1 :
         ((type == EMoveType::Seam) ? m_last_line_id : m_line_id);

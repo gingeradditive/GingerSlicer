@@ -6,6 +6,7 @@
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/CustomGCode.hpp"
+#include "libslic3r/ExclusionVolumes.hpp"
 
 #include <cstdint>
 #include <array>
@@ -137,6 +138,19 @@ class Print;
 
     using ConflictResultOpt = std::optional<ConflictResult>;
 
+    // Ginger: primo movimento che finisce dentro una zona esclusa (vedi ExclusionVolumes.hpp).
+    // Coordinate macchina, cioè quelle del G-code, senza l'offset del piatto.
+    struct ExclusionViolation
+    {
+        int          volume_index{ -1 };    // indice nell'opzione exclusion_volumes
+        BoundingBoxf3 volume;               // la zona
+        Vec3d        position{ Vec3d::Zero() }; // punto di arrivo del movimento
+        unsigned int gcode_id{ 0 };         // riga del G-code
+        unsigned int layer_id{ 0 };         // layer (da 1, 0 prima del primo layer)
+        size_t       count{ 0 };            // movimenti fuori regola in tutto
+    };
+    using ExclusionViolationOpt = std::optional<ExclusionViolation>;
+
     struct GCodeProcessorResult
     {
         ConflictResultOpt conflict_result;
@@ -207,6 +221,8 @@ class Print;
         Pointfs bed_exclude_area;
         //BBS: add toolpath_outside
         bool toolpath_outside;
+        // Ginger: movimento che finisce in una zona esclusa; blocca export e stampa
+        ExclusionViolationOpt exclusion_violation;
         //BBS: add object_label_enabled
         bool label_object_enabled;
         //BBS : extra retraction when change filament,experiment func
@@ -247,6 +263,7 @@ class Print;
             printable_area = other.printable_area;
             bed_exclude_area = other.bed_exclude_area;
             toolpath_outside = other.toolpath_outside;
+            exclusion_violation = other.exclusion_violation;
             label_object_enabled = other.label_object_enabled;
             long_retraction_when_cut = other.long_retraction_when_cut;
             timelapse_warning_code = other.timelapse_warning_code;
@@ -696,6 +713,9 @@ class Print;
         //BBS: x, y offset for gcode generated
         double          m_x_offset{ 0 };
         double          m_y_offset{ 0 };
+        // Ginger: zone escluse, in coordinate macchina
+        ExclusionVolumes m_exclusion_volumes;
+        void check_exclusion_volumes(EMoveType type);
         //BBS: arc move related data
         EMovePathType m_move_path_type{ EMovePathType::Noop_move };
         Vec3f m_arc_center{ Vec3f::Zero() };    // mm

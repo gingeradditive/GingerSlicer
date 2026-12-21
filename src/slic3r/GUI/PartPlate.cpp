@@ -33,6 +33,7 @@
 #include "2DBed.hpp"
 #include "3DBed.hpp"
 #include "PartPlate.hpp"
+#include "libslic3r/ExclusionVolumes.hpp"
 #include "Camera.hpp"
 #include "GUI_Colors.hpp"
 #include "GUI_ObjectList.hpp"
@@ -2092,7 +2093,45 @@ bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* boundi
 			outside = false;
 	}
 
+	// Ginger: un oggetto che entra in una zona esclusa è trattato come fuori dal piatto.
+	// Il bounding box è conservativo, ma le zone sono in alto e il G-code viene comunque
+	// controllato a parte.
+	if (!outside) {
+		for (const BoundingBoxf3& volume : get_exclusion_volumes())
+			if (exclusion_volume_intersects(volume, instance_box)) {
+				outside = true;
+				break;
+			}
+	}
+
 	return outside;
+}
+
+ExclusionVolumes PartPlate::get_exclusion_volumes() const
+{
+	ExclusionVolumes volumes;
+	const DynamicPrintConfig* config = m_plater ? m_plater->config() : nullptr;
+	const ConfigOptionStrings* opt = config ? config->option<ConfigOptionStrings>("exclusion_volumes") : nullptr;
+	if (opt == nullptr || opt->values.empty())
+		return volumes;
+
+	// Le zone sono in coordinate macchina: nella scena ogni piatto ha la sua origine.
+	volumes = parse_exclusion_volumes(opt->values);
+	const Vec3d offset(m_origin.x(), m_origin.y(), 0.);
+	for (BoundingBoxf3& volume : volumes) {
+		volume.min += offset;
+		volume.max += offset;
+	}
+	return volumes;
+}
+
+void PartPlate::update_all_instances_exclude_status()
+{
+	// copia: update_instance_exclude_status non tocca obj_to_instance_set, ma meglio non
+	// dipenderne
+	const std::set<std::pair<int, int>> instances = obj_to_instance_set;
+	for (const std::pair<int, int>& item : instances)
+		update_instance_exclude_status(item.first, item.second);
 }
 
 //judge whether instance is intesected with plate or not
@@ -4403,6 +4442,13 @@ int PartPlateList::add_to_plate(int obj_id, int instance_id, int plate_id)
 }
 
 //reload all objects
+void PartPlateList::update_exclusion_volumes_status()
+{
+	for (PartPlate* plate : m_plate_list)
+		if (plate != nullptr)
+			plate->update_all_instances_exclude_status();
+}
+
 int PartPlateList::reload_all_objects(bool except_locked, int plate_index)
 {
 	int ret = 0;

@@ -68,6 +68,8 @@
 
 #define CLI_SLICING_ERROR                  -100
 #define CLI_GCODE_PATH_CONFLICTS           -101
+// Ginger: un movimento finisce in una zona esclusa (opzione exclusion_volumes)
+#define CLI_GCODE_IN_EXCLUSION_VOLUME      -102
 
 
 namespace boost { namespace filesystem { class directory_entry; }}

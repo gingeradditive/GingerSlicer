@@ -9,6 +9,7 @@
 #include "Camera.hpp"
 
 #include "libslic3r/BuildVolume.hpp"
+#include "libslic3r/ExclusionVolumes.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Geometry.hpp"
@@ -972,10 +973,22 @@ void GLVolumeCollection::render(GLVolumeCollection::ERenderType       type,
             shader->set_uniform("print_volume.type", static_cast<int>(m_print_volume.type));
             shader->set_uniform("print_volume.xy_data", m_print_volume.data);
             shader->set_uniform("print_volume.z_data", m_print_volume.zs);
+
+            // Ginger: anche la parte dentro una zona esclusa si scurisce (max 8, come nello shader)
+            const int exclusion_count = std::min<int>(int(m_exclusion_volumes.size()), 8);
+            shader->set_uniform("exclusion_volumes_count", exclusion_count);
+            for (int i = 0; i < exclusion_count; ++i) {
+                const std::string idx = "[" + std::to_string(i) + "]";
+                const Vec3f min = m_exclusion_volumes[i].min.cast<float>();
+                const Vec3f max = m_exclusion_volumes[i].max.cast<float>();
+                shader->set_uniform(("exclusion_volumes_min" + idx).c_str(), min);
+                shader->set_uniform(("exclusion_volumes_max" + idx).c_str(), max);
+            }
         }
         else {
             //use -1 ad a invalid type
             shader->set_uniform("print_volume.type", -1);
+            shader->set_uniform("exclusion_volumes_count", 0);
         }
         
         bool  enable_support;
@@ -1075,6 +1088,8 @@ bool GLVolumeCollection::check_outside_state(const BuildVolume &build_volume, Mo
     const Pointfs& pp_bed_shape = curr_plate->get_shape();
     BuildVolume plate_build_volume(pp_bed_shape, build_volume.printable_height());
     const std::vector<BoundingBoxf3>& exclude_areas = curr_plate->get_exclude_areas();
+    // Ginger: un volume che entra in una zona esclusa si colora come fuori dal piatto
+    const ExclusionVolumes exclusion_volumes = curr_plate->get_exclusion_volumes();
 
     for (GLVolume* volume : this->volumes)
     {
@@ -1102,6 +1117,15 @@ bool GLVolumeCollection::check_outside_state(const BuildVolume &build_volume, Mo
                     break;
                 }
                 assert(state != BuildVolume::ObjectState::Below);
+
+                if (state == BuildVolume::ObjectState::Inside && !exclusion_volumes.empty()) {
+                    const BoundingBoxf3 bb = volume_bbox(*volume);
+                    for (const BoundingBoxf3& exclusion_volume : exclusion_volumes)
+                        if (exclusion_volume_intersects(exclusion_volume, bb)) {
+                            state = BuildVolume::ObjectState::Colliding;
+                            break;
+                        }
+                }
             }
 
             int64_t comp_id = ((int64_t)volume->composite_id.object_id << 32) | ((int64_t)volume->composite_id.instance_id);
