@@ -15,6 +15,7 @@
 #include "../ClipperUtils.hpp"
 #include "../Flow.hpp"
 #include "../Config.hpp"
+#include "../PrintConfig.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -294,12 +295,138 @@ class ExtrusionQualityEstimator
     std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<Linef>> next_layer_boundaries;
     std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<CurledLine>> prev_curled_extrusions;
     std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<CurledLine>> next_curled_extrusions;
+    // Ginger overhang_measured_on: the area printed on the layer below, what the walls are measured against (bridges
+    // keep the outline). Empty where the layer was prepared with omoOutline.
+    std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<Linef>> prev_wall_support;
+    std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<Linef>> next_wall_support;
     const PrintObject                                                            *current_object;
+
+    // Ginger: the beads of one extrusion entity as covered area, sparse infill only with count_sparse. Ironing adds no
+    // material.
+    static void append_printed_area(const ExtrusionEntity &entity, bool count_sparse, Polygons &out)
+    {
+        if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
+            for (const ExtrusionEntity *e : collection->entities)
+                append_printed_area(*e, count_sparse, out);
+        } else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
+            for (const ExtrusionPath &path : loop->paths)
+                append_printed_area(path, count_sparse, out);
+        } else if (const auto *multi = dynamic_cast<const ExtrusionMultiPath *>(&entity)) {
+            for (const ExtrusionPath &path : multi->paths)
+                append_printed_area(path, count_sparse, out);
+        } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity)) {
+            // Round ends: two paths of one wall meeting at an angle (Arachne splits a loop where its width changes)
+            // leave a wedge between butt ends whose tip reaches the centre line, and the wall above reads half
+            // unsupported there. With jtRound the miter limit argument is the arc tolerance: Clipper's default
+            // (0.25 scaled units) would put thousands of points on every end.
+            if (path->role() != erIroning && (count_sparse || path->role() != erInternalInfill))
+                polygons_append(out, offset(path->polyline, float(scale_(0.5 * path->width)) + SCALED_EPSILON, ClipperLib::jtRound,
+                                            scale_(0.02), ClipperLib::etOpenRound));
+        }
+    }
+
+    // Ginger: what a layer offers to the walls of the layer above. The slice outline counts its whole interior as
+    // support, so a wall leaning into the part over sparse infill (or over nothing: Lightning prints no tree where no
+    // top surface needs one) is never an overhang; the beads actually printed are the support.
+    static ExPolygons printed_wall_support(const Layer &layer, bool count_sparse)
+    {
+        Polygons covered;
+        for (const LayerRegion *layerm : layer.regions()) {
+            append_printed_area(layerm->perimeters, count_sparse, covered);
+            append_printed_area(layerm->thin_fills, count_sparse, covered);
+            append_printed_area(layerm->fills, count_sparse, covered);
+        }
+        // Wall rib links are spliced in at G-code time from the layer plan, they are not in the perimeters: their
+        // corridors are the area of the rib beads.
+        for (const WallRibMerge &merge : layer.wall_ribs)
+            polygons_append(covered, merge.corridors);
+        return union_ex(covered);
+    }
+
+    // Ginger overhang_measured_on: a wall is sampled every WALL_SUPPORT_SAMPLE widths. The overhang is otherwise read
+    // at the path points and where the bead crosses a support edge only: a straight wall leaning into the part runs
+    // parallel to the wall below, inside its bead, while its ends rest on the walls it meets, so its whole length
+    // between two corners would read as supported.
+    static constexpr float  WALL_SUPPORT_SAMPLE = 0.5f;
+    // Along a wall measured against the printed support, a stretch whose speed differs from both neighbours only over
+    // a short length follows them.
+    // - A slowed gap shorter than WALL_SUPPORT_GAP widths between full-speed stretches is bridged by the bead (dense
+    //   infill under a wall leaves gaps of about a millimetre), unless the outline overhangs there too. A segment
+    //   takes the lower speed of its two ends, so one unsupported sample slows two samples' worth of wall: the gap
+    //   limit sits above that.
+    // - A full-speed patch shorter than WALL_SUPPORT_PATCH widths between slowed stretches (a Lightning branch meeting
+    //   the wall below) holds up too little of the bead, and on a screw extruder every speed step is a flow step.
+    static constexpr double WALL_SUPPORT_GAP   = 1.5;
+    static constexpr double WALL_SUPPORT_PATCH = 3.;
+    void follow_short_speed_runs(std::vector<ProcessedPoint> &points, float original_speed, float width, float outline_slow_distance)
+    {
+        // segment k runs from points[k] to points[k + 1] at points[k].speed
+        struct Run { size_t first, last; bool slow; double length; };   // segments [first, last)
+        auto runs_of = [&points, original_speed]() {
+            std::vector<Run> runs;
+            for (size_t k = 0; k + 1 < points.size();) {
+                Run run{k, k, points[k].speed < original_speed - 1.f, 0.};
+                for (; k + 1 < points.size() && (points[k].speed < original_speed - 1.f) == run.slow; ++k)
+                    run.length += unscaled((points[k + 1].p - points[k].p).cast<double>().norm());
+                run.last = k;
+                runs.push_back(run);
+            }
+            return runs;
+        };
+        auto follow_neighbours = [&points](const Run &run) {
+            const ProcessedPoint &before = points[run.first - 1], &after = points[run.last];
+            for (size_t k = run.first; k < run.last; ++k) {
+                points[k].speed   = std::min(before.speed, after.speed);
+                points[k].overlap = std::min(before.overlap, after.overlap);
+            }
+        };
+        const AABBTreeLines::LinesDistancer<Linef> &outline = prev_layer_boundaries[current_object];
+        std::vector<Run> runs = runs_of();
+        for (size_t r = 1; r + 1 < runs.size(); ++r) {
+            const Run &run = runs[r];
+            if (!run.slow || run.length >= WALL_SUPPORT_GAP * width)
+                continue;
+            bool outline_overhang = false;
+            for (size_t k = run.first; k <= run.last && !outline_overhang; ++k)
+                outline_overhang = std::get<0>(outline.distance_from_lines_extra<true>(unscaled(points[k].p))) + 0.5f * width >
+                                   outline_slow_distance;
+            if (!outline_overhang)
+                follow_neighbours(run);
+        }
+        runs = runs_of();
+        for (size_t r = 1; r + 1 < runs.size(); ++r)
+            if (!runs[r].slow && runs[r].length < WALL_SUPPORT_PATCH * width)
+                follow_neighbours(runs[r]);
+    }
+
+    // Ginger overhang_measured_on: the samples go again where they change nothing (a point on the straight line
+    // between its neighbours, same speed on both sides), so the G-code is split only where the speed changes. The
+    // merged stretch keeps the lowest overlap of its pieces (overhang fan).
+    static void drop_unneeded_points(std::vector<ProcessedPoint> &points)
+    {
+        if (points.size() < 3)
+            return;
+        std::vector<ProcessedPoint> kept;
+        kept.reserve(points.size());
+        kept.push_back(points.front());
+        for (size_t k = 1; k + 1 < points.size(); ++k) {
+            ProcessedPoint &a = kept.back();
+            const ProcessedPoint &b = points[k], &c = points[k + 1];
+            const Vec2d ab = (b.p - a.p).cast<double>(), ac = (c.p - a.p).cast<double>();
+            const bool on_line = std::abs(cross2(ab, ac)) <= SCALED_EPSILON * ac.norm() && ab.dot(ac) > 0. && ab.squaredNorm() < ac.squaredNorm();
+            if (on_line && a.speed == b.speed)
+                a.overlap = std::min(a.overlap, b.overlap);
+            else
+                kept.push_back(b);
+        }
+        kept.push_back(points.back());
+        points = std::move(kept);
+    }
 
 public:
     void set_current_object(const PrintObject *object) { current_object = object; }
 
-    void prepare_for_new_layer(const PrintObject * obj, const Layer *layer)
+    void prepare_for_new_layer(const PrintObject * obj, const Layer *layer, OverhangMeasuredOn wall_support = omoOutline)
     {
         if (layer == nullptr) return;
         const PrintObject *object = obj;
@@ -307,6 +434,10 @@ public:
         next_layer_boundaries[object] = AABBTreeLines::LinesDistancer<Linef>{to_unscaled_linesf(layer->lslices)};
         prev_curled_extrusions[object] = next_curled_extrusions[object];
         next_curled_extrusions[object] = AABBTreeLines::LinesDistancer<CurledLine>{layer->curled_lines};
+        prev_wall_support[object] = std::move(next_wall_support[object]);
+        next_wall_support[object] = wall_support == omoOutline ?
+            AABBTreeLines::LinesDistancer<Linef>{} :
+            AABBTreeLines::LinesDistancer<Linef>{to_unscaled_linesf(printed_wall_support(*layer, wall_support == omoAllLines))};
     }
 
     std::vector<ProcessedPoint> estimate_extrusion_quality(const ExtrusionPath                &path,
@@ -314,8 +445,18 @@ public:
                                                            const ConfigOptionFloatsOrPercents &speeds,
                                                            float                               ext_perimeter_speed,
                                                            float                               original_speed,
-                                                           bool								   slowdown_for_curled_edges)
+                                                           bool								   slowdown_for_curled_edges,
+                                                           bool                                use_wall_support = false)
     {
+        // Ginger overhang_measured_on: a wall is measured against what the layer below printed (outline as fallback
+        // where that layer was not prepared for it)
+        const AABBTreeLines::LinesDistancer<Linef> *prev_support = &prev_layer_boundaries[current_object];
+        if (use_wall_support) {
+            auto it = prev_wall_support.find(current_object);
+            use_wall_support = it != prev_wall_support.end() && !it->second.get_lines().empty();
+            if (use_wall_support)
+                prev_support = &it->second;
+        }
         size_t                               speed_sections_count = std::min(overlaps.values.size(), speeds.values.size());
         std::vector<std::pair<float, float>> speed_sections;
         
@@ -361,9 +502,9 @@ public:
         // Orca: Pass to the point properties estimator the smallest ovehang distance that triggers a slowdown (smallest_distance_with_lower_speed)
         std::vector<ExtendedPoint> extended_points = estimate_points_properties<true, true, true, true>
                                                                 (path.polyline.points,
-                                                                 prev_layer_boundaries[current_object],
+                                                                 *prev_support,
                                                                  path.width,
-                                                                 -1,
+                                                                 use_wall_support ? WALL_SUPPORT_SAMPLE * path.width : -1.f,
                                                                  smallest_distance_with_lower_speed);
         const auto width_inv = 1.0f / path.width;
         std::vector<ProcessedPoint> processed_points;
@@ -454,6 +595,10 @@ public:
             float overlap = std::min(1 - (curr.distance+artificial_distance_to_curled_lines) * width_inv, 1 - (next.distance+artificial_distance_to_curled_lines) * width_inv);
 			
             processed_points.push_back({ scaled(curr.position), extrusion_speed, overlap });
+        }
+        if (use_wall_support) {
+            follow_short_speed_runs(processed_points, original_speed, path.width, smallest_distance_with_lower_speed);
+            drop_unneeded_points(processed_points);
         }
         return processed_points;
     }

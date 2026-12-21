@@ -1,3 +1,5 @@
+#include <chrono>
+#include <atomic>
 #include "BoundingBox.hpp"
 #include "Config.hpp"
 #include "Polygon.hpp"
@@ -22,6 +24,7 @@
 #include "libslic3r/format.hpp"
 #include "Time.hpp"
 #include "GCode/ExtrusionProcessor.hpp"
+#include "GCode/PelletScrewLaw.hpp" // Pellet screw law (Ginger), MVP stage
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -79,6 +82,68 @@ using namespace std::literals::string_view_literals;
 #endif
 
 #include <assert.h>
+
+// GINGER_SP_PROFILE=1: cronometro per fase dell'export G-code single path (osservazione pura;
+// senza la variabile costa un branch cached per scope). Dump a fine processo, come il profiler
+// del connettore in FillBase.cpp.
+namespace {
+struct GCodeSPProfile {
+    enum Phase : unsigned { phExport, phLayer, phPerimeters, phSeamPlan, phInfillRouted, phRoutedPrep, phRoutedAbsorb, phRoutedDecide, phRoutedTour, phSupport, phPressureEq, phCooling, phPAProc, phOutput, phSeamPlacer, phProcessor, N };
+    static const char *name(unsigned i) {
+        static const char *n[N] = { "do_export", "process_layer(generator)", "perimeters", "seam_plan(routed plan mode)", "infill_routed(emission)", "routed: unita' e campioni", "routed: assorbibilita'", "routed: decisions (assign/absorb)", "routed: build_tour", "support", "filter: pressure_equalizer", "filter: cooling", "filter: pa_processor", "filter: output write", "SeamPlacer::init", "GCodeProcessor::finalize" };
+        return n[i];
+    }
+    std::atomic<uint64_t> ns[N] {}, cnt[N] {};
+    static bool enabled() { static const bool on = std::getenv("GINGER_SP_PROFILE") != nullptr; return on; }
+    static GCodeSPProfile &get() {
+        static GCodeSPProfile p;
+        static const bool reg = [] { std::atexit(&GCodeSPProfile::dump); return true; }();
+        (void)reg;
+        return p;
+    }
+    static void dump() {
+        GCodeSPProfile &p = get();
+        fprintf(stderr, "[SPPROF] ============ single-path G-code export profile ============%s", "\n");
+        for (unsigned i = 0; i < N; ++ i)
+            fprintf(stderr, "[SPPROF] %-36s %9.3f s  (%llu calls)%s", name(i), p.ns[i].load() * 1e-9, (unsigned long long)p.cnt[i].load(), "\n");
+    }
+    struct Scope {
+        unsigned ph; std::chrono::steady_clock::time_point t0; bool on;
+        explicit Scope(unsigned ph_) : ph(ph_), on(GCodeSPProfile::enabled()) { if (on) t0 = std::chrono::steady_clock::now(); }
+        ~Scope() { if (on) { auto &p = GCodeSPProfile::get(); p.ns[ph] += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); ++ p.cnt[ph]; } }
+    };
+};
+} // namespace
+
+// Ginger single path: variabili d'ambiente del router lette UNA volta (prima erano 19 letture sparse,
+// 7 della sola GINGER_SP_ROUTEDBG). Vedi docs/ginger/DFM.md sezione 7.
+struct SinglePathEnv
+{
+    bool   route_dbg;      // GINGER_SP_ROUTEDBG: righe [ROUTE]
+    double touch_w;        // GINGER_SP_TOUCH_W: reach dei contatti in cordoni (corsia veloce), default 12
+    double extent_w;       // GINGER_SP_EXTENT_W: estensione (capi) oltre cui un path/atomica e' "maggiore", default 24
+    double change_w;       // GINGER_SP_CHANGE_W: peso dei salti di cambio layer nel piano e nel tour isole, default 1.5
+    bool   tour;           // GINGER_SP_TOUR: ordine a tour dei maggiori (0 = greedy)
+    bool   tour_seam;      // GINGER_SP_TOUR_SEAM: seam del wall dal piano del tour
+    int    depth;          // GINGER_SP_DEPTH: profondita' di sospensione annidata (1 = nessuna; 4 misurato peggiore)
+    double seam_lookahead; // GINGER_SP_SEAM_LOOKAHEAD: peso del layer sopra nella seam con rib, default 0.01
+    static const SinglePathEnv &get() { static const SinglePathEnv e = read(); return e; }
+    static SinglePathEnv read() {
+        auto num  = [](const char *k, double d) { const char *v = std::getenv(k); return v ? std::atof(v) : d; };
+        auto flag = [](const char *k, bool d)   { const char *v = std::getenv(k); return v ? std::atoi(v) != 0 : d; };
+        SinglePathEnv e;
+        e.route_dbg      = std::getenv("GINGER_SP_ROUTEDBG") != nullptr;
+        e.touch_w        = num("GINGER_SP_TOUCH_W", 12.);
+        e.extent_w       = num("GINGER_SP_EXTENT_W", 24.);
+        e.change_w       = num("GINGER_SP_CHANGE_W", 1.5);
+        e.tour           = flag("GINGER_SP_TOUR", true);
+        e.tour_seam      = flag("GINGER_SP_TOUR_SEAM", true);
+        e.depth          = int(num("GINGER_SP_DEPTH", 1.));
+        e.seam_lookahead = num("GINGER_SP_SEAM_LOOKAHEAD", 0.01);
+        return e;
+    }
+};
+
 
 namespace Slic3r {
 
@@ -1560,7 +1625,8 @@ void GCode::do_export(Print* print, const char* path, GCodeProcessorResult* resu
         }
     }
 
-    m_processor.finalize(true);
+    { GCodeSPProfile::Scope sp_prof_proc(GCodeSPProfile::phProcessor);
+    m_processor.finalize(true); }
 //    DoExport::update_print_estimated_times_stats(m_processor, print->m_print_statistics);
     DoExport::update_print_estimated_stats(m_processor, m_writer.extruders(), print->m_print_statistics, print->config());
     if (result != nullptr) {
@@ -1817,6 +1883,7 @@ static BambuBedType to_bambu_bed_type(BedType type)
 void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb)
 {
     PROFILE_FUNC();
+    GCodeSPProfile::Scope sp_prof_scope(GCodeSPProfile::phExport);
 
     // modifies m_silent_time_estimator_enabled
     DoExport::init_gcode_processor(print.config(), m_processor, m_silent_time_estimator_enabled);
@@ -1887,23 +1954,21 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     if (print.config().spiral_mode.value)
         m_spiral_vase = make_unique<SpiralVase>(print.config());
 
-    if (print.config().max_volumetric_extrusion_rate_slope.value > 0){
-    		// Only a global sweep is driven by the PressureEqualizer itself; per-object
-    		// sweeps are communicated through ;_ERS_SWEEP tags emitted at object changes.
-    		// An automatic step (step <= 0) is resolved here with the plate's layer
-    		// count (m_layer_count, computed above): the PressureEqualizer streams the
-    		// layers and cannot know the total by itself.
-    		const Calib_Params *global_sweep = print.global_calib_params();
-    		Calib_Params        global_sweep_resolved;
-    		if (global_sweep != nullptr && global_sweep->step <= 0.) {
-    			global_sweep_resolved      = *global_sweep;
-    			global_sweep_resolved.step = calib_sweep_effective_step(*global_sweep, size_t(m_layer_count));
-    			global_sweep               = &global_sweep_resolved;
-    		}
-    		m_pressure_equalizer = make_unique<PressureEqualizer>(print.config(), global_sweep);
-    		m_enable_extrusion_role_markers = (bool)m_pressure_equalizer;
+    // Pellet screw law (Ginger): with the law on, the PressureEqualizer runs only with the law's Flow change slope, inside
+    // its runs (the stops are set where the law is created).
+    const bool screw_law_on = PelletScrewLaw::enabled(print.config());
+    const double screw_law_slope = print.config().screw_law_flow_slope.values.empty() ? 0. : print.config().screw_law_flow_slope.get_at(0);
+    if (print.config().max_volumetric_extrusion_rate_slope.value > 0 && !screw_law_on) {
+        m_pressure_equalizer = make_unique<PressureEqualizer>(print.config());
+        m_enable_extrusion_role_markers = (bool)m_pressure_equalizer;
+    } else if (screw_law_on && screw_law_slope > 0) {
+        m_pressure_equalizer = make_unique<PressureEqualizer>(print.config());
+        m_pressure_equalizer->set_screw_law(float(screw_law_slope),
+                                            float(print.config().max_volumetric_extrusion_rate_slope_segment_length.value),
+                                            print.config().extrusion_rate_smoothing_external_perimeter_only.value);
+        m_enable_extrusion_role_markers = true;
     } else
-	    m_enable_extrusion_role_markers = false;
+        m_enable_extrusion_role_markers = false;
 
     if (!print.config().small_area_infill_flow_compensation_model.empty())
         m_small_area_infill_flow_compensator = make_unique<SmallAreaInfillFlowCompensator>(print.config());
@@ -1937,6 +2002,10 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         std::ostringstream max_height_z_tip;
         max_height_z_tip<<"; max_z_height: " << std::fixed << std::setprecision(2) << max_height_z << '\n';
         file.writeln(max_height_z_tip.str());
+
+        // Ginger: settings forced by the pellet screw law (PelletScrewLaw::takeover in Print::apply)
+        for (const std::string &t : print.screw_law_takeover())
+            file.write_format("; screw_law_takeover: %s\n", t.c_str());
     }
 
     file.write_format("; HEADER_BLOCK_END\n\n");
@@ -2381,7 +2450,8 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
 
     // Collect custom seam data from all objects.
     std::function<void(void)> throw_if_canceled_func = [&print]() { print.throw_if_canceled(); };
-    m_seam_placer.init(print, throw_if_canceled_func);
+    { GCodeSPProfile::Scope sp_prof_seam(GCodeSPProfile::phSeamPlacer);
+    m_seam_placer.init(print, throw_if_canceled_func); }
 
     // BBS: get path for change filament
     if (m_writer.multiple_extruders) {
@@ -2415,6 +2485,12 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
         if (print.config().print_sequence == PrintSequence::ByObject && !has_wipe_tower) {
             size_t finished_objects = 0;
             const PrintObject *prev_object = (*print_object_instance_sequential_active)->print_object;
+            // Pellet screw law (Ginger): one law for all the objects, the screw state carries over from one to the next
+            std::unique_ptr<PelletScrewLaw> screw_law_seq = PelletScrewLaw::create(print.config());
+            m_screw_law_seq = screw_law_seq.get();
+            if (screw_law_seq && m_pressure_equalizer)
+                m_pressure_equalizer->set_screw_law_stops(screw_law_seq->params().mach.stop_travel_mm,
+                                                          screw_law_seq->params().mach.stop_travel_counts_z);
             for (; print_object_instance_sequential_active != print_object_instances_ordering.end(); ++ print_object_instance_sequential_active) {
                 const PrintObject &object = *(*print_object_instance_sequential_active)->print_object;
                 if (&object != prev_object || tool_ordering.first_extruder() != final_extruder_id) {
@@ -2438,17 +2514,20 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                     m_enable_cooling_markers = false; // we're not filtering these moves through CoolingBuffer
                     m_avoid_crossing_perimeters.use_external_mp_once();
                     // BBS. change tool before moving to origin point.
+                    // Ginger: with the screw law these moves go through it too (the stop between the objects, its position)
+                    std::string to_next;
                     if (m_writer.need_toolchange(initial_extruder_id)) {
                         const PrintObjectConfig& object_config = object.config();
                         coordf_t initial_layer_print_height = print.config().initial_layer_print_height.value;
-                        file.write(this->set_extruder(initial_extruder_id, initial_layer_print_height, true));
+                        to_next += this->set_extruder(initial_extruder_id, initial_layer_print_height, true);
                         prime_extruder = true;
                     }
                     else {
-                        file.write(this->retract());
+                        to_next += this->retract();
                     }
-                    file.write(m_writer.travel_to_z(m_max_layer_z));
-                    file.write(this->travel_to(Point(0, 0), erNone, "move to origin position for next object"));
+                    to_next += m_writer.travel_to_z(m_max_layer_z);
+                    to_next += this->travel_to(Point(0, 0), erNone, "move to origin position for next object");
+                    file.write(m_screw_law_seq != nullptr ? m_screw_law_seq->process_layer(std::move(to_next)) : to_next);
                     m_enable_cooling_markers = true;
                     // Disable motion planner when traveling to first object point.
                     m_avoid_crossing_perimeters.disable_once();
@@ -2460,7 +2539,10 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                     // Set first layer bed and extruder temperatures, don't wait for it to reach the temperature.
                     this->_print_first_layer_bed_temperature(file, print, printing_by_object_gcode, initial_extruder_id, false);
                     this->_print_first_layer_extruder_temperatures(file, print, printing_by_object_gcode, initial_extruder_id, false);
-                    file.writeln(printing_by_object_gcode);
+                    if (m_screw_law_seq != nullptr)
+                        file.write(m_screw_law_seq->process_layer(printing_by_object_gcode + "\n"));
+                    else
+                        file.writeln(printing_by_object_gcode);
                 }
                 // Reset the cooling buffer internal state (the current position, feed rate, accelerations).
                 m_cooling_buffer->reset(this->writer().get_position());
@@ -2468,6 +2550,8 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                 // Process all layers of a single object instance (sequential mode) with a parallel pipeline:
                 // Generate G-code, run the filters (vase mode, cooling buffer), run the G-code analyser
                 // and export G-code into file.
+                if (m_screw_law_seq != nullptr)
+                    m_screw_law_seq->begin_object();
                 this->process_layers(print, tool_ordering, collect_layers_to_print(object), *print_object_instance_sequential_active - object.instances().data(), file, prime_extruder);
                 ++ finished_objects;
                 // Flag indicating whether the nozzle temperature changes from 1st to 2nd layer were performed.
@@ -2475,6 +2559,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
                 m_second_layer_things_done = false;
                 prev_object = &object;
             }
+            if (screw_law_seq != nullptr)
+                screw_law_seq->log_stats();
+            m_screw_law_seq = nullptr;
         } else {
             // Sort layers by Z.
             // All extrusion moves with the same top layer height are extruded uninterrupted.
@@ -2659,12 +2746,25 @@ void GCode::process_layers(
     const std::vector<std::pair<coordf_t, std::vector<LayerToPrint>>>   &layers_to_print,
     GCodeOutputStream                                                   &output_stream)
 {
+    // Pellet screw law (Ginger), MVP stage: post-processing right after the CoolingBuffer, only with
+    // GINGER_SCREW_LAW set (nullptr otherwise: the output is unchanged).
+    std::unique_ptr<PelletScrewLaw> screw_law = PelletScrewLaw::create(print.config());
+    if (screw_law) {
+        if (print.extruders().size() > 1)
+            throw Slic3r::RuntimeError("Pellet screw law: more than one extruder is used; the law models a single screw. "
+                                       "Print with one filament or disable Filament > Screw law.");
+        if (m_pressure_equalizer)
+            m_pressure_equalizer->set_screw_law_stops(screw_law->params().mach.stop_travel_mm, screw_law->params().mach.stop_travel_counts_z);
+    }
+    // machine.stop_travel_counts_z: the law holds the end of each layer until the next one; a NOP layer at the end
+    // releases the last one
+    const bool law_hold = screw_law && screw_law->params().mach.stop_travel_counts_z;
     // The pipeline is variable: The vase mode filter is optional.
     size_t layer_to_print_idx = 0;
     const auto generator = tbb::make_filter<void, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print, &layer_to_print_idx](tbb::flow_control& fc) -> LayerResult {
+        [this, &print, &tool_ordering, &print_object_instances_ordering, &layers_to_print, &layer_to_print_idx, law_hold](tbb::flow_control& fc) -> LayerResult {
             if (layer_to_print_idx >= layers_to_print.size()) {
-                if (layer_to_print_idx == layers_to_print.size() + (m_pressure_equalizer ? 1 : 0)) {
+                if (layer_to_print_idx == layers_to_print.size() + (m_pressure_equalizer ? 1 : 0) + (law_hold ? 1 : 0)) {
                     fc.stop();
                     return {};
                 } else {
@@ -2682,6 +2782,7 @@ void GCode::process_layers(
                 //BBS
                 check_placeholder_parser_failed();
                 print.throw_if_canceled();
+                GCodeSPProfile::Scope sp_prof_layer(GCodeSPProfile::phLayer);
                 return this->process_layer(print, layer.second, layer_tools, &layer == &layers_to_print.back(), &print_object_instances_ordering, size_t(-1));
             }
         });
@@ -2701,22 +2802,29 @@ void GCode::process_layers(
         });
     const auto pressure_equalizer = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [pressure_equalizer = this->m_pressure_equalizer.get()](LayerResult in) -> LayerResult {
+            GCodeSPProfile::Scope sp_prof_pe(GCodeSPProfile::phPressureEq);
             return pressure_equalizer->process_layer(std::move(in));
         });
     const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get()](LayerResult in) -> std::string {
+        [&cooling_buffer = *this->m_cooling_buffer.get(), law = screw_law.get(), law_hold, &layers_to_print](LayerResult in) -> std::string {
+            GCodeSPProfile::Scope sp_prof_cool(GCodeSPProfile::phCooling);
         	if (in.nop_layer_result)
-                return in.gcode;
-            return cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
+                return law_hold ? law->process_layer(std::string(), false, false) : in.gcode;   // the law's held end of the print
+            std::string out = cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
+            // a spiral vase layer that is not the last goes on in the next layer without a stop: one run for the law
+            if (law != nullptr)
+                out = law->process_layer(std::move(out), in.spiral_vase_enable && in.layer_id + 1 < layers_to_print.size(), law_hold);
+            return out;
         });
     const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
             [&pa_processor = *this->m_pa_processor](std::string in) -> std::string {
+                GCodeSPProfile::Scope sp_prof_pa(GCodeSPProfile::phPAProc);
                 return pa_processor.process_layer(std::move(in));
             }
         );
     
     const auto output = tbb::make_filter<std::string, void>(slic3r_tbb_filtermode::serial_in_order,
-        [&output_stream](std::string s) { output_stream.write(s); }
+        [&output_stream](std::string s) { GCodeSPProfile::Scope sp_prof_out(GCodeSPProfile::phOutput); output_stream.write(s); }
     );
 
     const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
@@ -2748,6 +2856,9 @@ void GCode::process_layers(
         tbb::parallel_pipeline(12, generator & pressure_equalizer & cooling & fan_mover & pa_processor_filter & output);
     else
     	tbb::parallel_pipeline(12, generator & cooling & fan_mover & pa_processor_filter & output);
+    // Pellet screw law (Ginger), MVP stage
+    if (screw_law != nullptr)
+        screw_law->log_stats();
 }
 
 // Process all layers of a single object instance (sequential mode) with a parallel pipeline:
@@ -2762,12 +2873,15 @@ void GCode::process_layers(
     // BBS
     const bool                               prime_extruder)
 {
+    // Pellet screw law (Ginger), machine.stop_travel_counts_z: the law holds the end of each layer until the next one;
+    // a NOP layer at the end releases the last one
+    const bool law_hold = m_screw_law_seq != nullptr && m_screw_law_seq->params().mach.stop_travel_counts_z;
     // The pipeline is variable: The vase mode filter is optional.
     size_t layer_to_print_idx = 0;
     const auto generator = tbb::make_filter<void, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
-        [this, &print, &tool_ordering, &layers_to_print, &layer_to_print_idx, single_object_idx, prime_extruder](tbb::flow_control& fc) -> LayerResult {
+        [this, &print, &tool_ordering, &layers_to_print, &layer_to_print_idx, single_object_idx, prime_extruder, law_hold](tbb::flow_control& fc) -> LayerResult {
             if (layer_to_print_idx >= layers_to_print.size()) {
-                if (layer_to_print_idx == layers_to_print.size() + (m_pressure_equalizer ? 1 : 0)) {
+                if (layer_to_print_idx == layers_to_print.size() + (m_pressure_equalizer ? 1 : 0) + (law_hold ? 1 : 0)) {
                     fc.stop();
                     return {};
                 } else {
@@ -2782,6 +2896,7 @@ void GCode::process_layers(
                 //BBS
                 check_placeholder_parser_failed();
                 print.throw_if_canceled();
+                GCodeSPProfile::Scope sp_prof_layer(GCodeSPProfile::phLayer);
                 return this->process_layer(print, { std::move(layer) }, tool_ordering.tools_for_layer(layer.print_z()), &layer == &layers_to_print.back(), nullptr, single_object_idx, prime_extruder);
             }
         });
@@ -2800,22 +2915,29 @@ void GCode::process_layers(
         });
     const auto pressure_equalizer = tbb::make_filter<LayerResult, LayerResult>(slic3r_tbb_filtermode::serial_in_order,
         [pressure_equalizer = this->m_pressure_equalizer.get()](LayerResult in) -> LayerResult {
-             return pressure_equalizer->process_layer(std::move(in));
+             GCodeSPProfile::Scope sp_prof_pe(GCodeSPProfile::phPressureEq);
+            return pressure_equalizer->process_layer(std::move(in));
         });
     const auto cooling = tbb::make_filter<LayerResult, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&cooling_buffer = *this->m_cooling_buffer.get()](LayerResult in)->std::string {
+        [&cooling_buffer = *this->m_cooling_buffer.get(), law = m_screw_law_seq, law_hold, &layers_to_print](LayerResult in)->std::string {
             if (in.nop_layer_result)
-                return in.gcode;
+                return law_hold ? law->process_layer(std::string(), false, false) : in.gcode;   // the law's held end of the object
+            GCodeSPProfile::Scope sp_prof_cool(GCodeSPProfile::phCooling);
+            // Pellet screw law (Ginger): as in the by-layer pipeline, one law across the objects (_do_export)
+            if (law != nullptr)
+                return law->process_layer(cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush),
+                                          in.spiral_vase_enable && in.layer_id + 1 < layers_to_print.size(), law_hold);
             return cooling_buffer.process_layer(std::move(in.gcode), in.layer_id, in.cooling_buffer_flush);
         });
     const auto pa_processor_filter = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
         [&pa_processor = *this->m_pa_processor](std::string in) -> std::string {
+            GCodeSPProfile::Scope sp_prof_pa(GCodeSPProfile::phPAProc);
             return pa_processor.process_layer(std::move(in));
         }
     );
     
     const auto output = tbb::make_filter<std::string, void>(slic3r_tbb_filtermode::serial_in_order,
-        [&output_stream](std::string s) { output_stream.write(s); }
+        [&output_stream](std::string s) { GCodeSPProfile::Scope sp_prof_out(GCodeSPProfile::phOutput); output_stream.write(s); }
     );
 
     const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
@@ -3527,7 +3649,11 @@ std::string GCode::generate_skirt(const Print &print,
 // Islands used to print in fixed construction order, which made every layer jump back across the whole
 // part (the same long diagonal repeated on every layer). Fills `entry[i]` = the entry point chosen for
 // island i (used to orient the wall seam / look-ahead). Returns a permutation of [0, cand.size()).
-static std::vector<size_t> order_islands_tour(const std::vector<std::vector<Point>> &cand, const Point &start, std::vector<Point> &entry)
+// Ginger (2026-09-07, figure plate 3, layer 214): `next_pts` = punti del layer SOPRA. Il tour
+// delle isole paga anche il salto dall'ultima isola al punto piu' vicino del layer sopra (e' il
+// prossimo cambio layer): l'isola che sparisce al layer dopo va stampata per prima, non per
+// ultima (prima: 175 mm per andarci + 176 mm di cambio layer per tornare).
+static std::vector<size_t> order_islands_tour(const std::vector<std::vector<Point>> &cand, const Point &start, std::vector<Point> &entry, const std::vector<Point> *next_pts = nullptr)
 {
     const size_t n = cand.size();
     entry.assign(n, start);
@@ -3535,6 +3661,16 @@ static std::vector<size_t> order_islands_tour(const std::vector<std::vector<Poin
     order.reserve(n);
     if (n == 0)
         return order;
+    // Peso > 1: a parita' di metri (l'isola che sparisce costa un salto in piu' comunque, dentro
+    // il layer o al cambio) meglio pagarlo dentro il layer: "il cambio layer e' la cosa piu'
+    // delicata". GINGER_SP_CHANGE_W, default 1.5.
+    static const double change_w = SinglePathEnv::get().change_w;
+    auto term = [&](const Point &p) -> double {
+        if (next_pts == nullptr || next_pts->empty()) return 0.;
+        double best = std::numeric_limits<double>::max();
+        for (const Point &q : *next_pts) best = std::min(best, (q - p).cast<double>().norm());
+        return change_w * best;
+    };
 
     auto nearest_in = [](const std::vector<Point> &pts, const Point &p, double &d2_out) -> Point {
         double best = std::numeric_limits<double>::max();
@@ -3566,8 +3702,9 @@ static std::vector<size_t> order_islands_tour(const std::vector<std::vector<Poin
         cur = be;
     }
 
-    // 2-opt over the chosen entry points, open tour anchored at `start` (cap to bound the cost).
-    if (n > 2 && n <= 256) {
+    // 2-opt over the chosen entry points, open tour anchored at `start` (cap to bound the cost);
+    // the tail pays the distance to the next layer (`term`).
+    if (n >= 2 && n <= 256) {
         auto dist = [](const Point &a, const Point &b) { return std::sqrt((a - b).cast<double>().squaredNorm()); };
         bool improved = true;
         int  guard    = 0;
@@ -3580,8 +3717,8 @@ static std::vector<size_t> order_islands_tour(const std::vector<std::vector<Poin
                     const Point &C = entry[order[j]];
                     const bool   has_succ = j + 1 < n;
                     const Point &D = has_succ ? entry[order[j + 1]] : C;
-                    double before = dist(A, B) + (has_succ ? dist(C, D) : 0.);
-                    double after  = dist(A, C) + (has_succ ? dist(B, D) : 0.);
+                    double before = dist(A, B) + (has_succ ? dist(C, D) : term(C));
+                    double after  = dist(A, C) + (has_succ ? dist(B, D) : term(B));
                     if (after + SCALED_EPSILON < before) {
                         std::reverse(order.begin() + i, order.begin() + j + 1);
                         improved = true;
@@ -3604,14 +3741,14 @@ static ConfigOption *sweep_gcode_config_option(const std::string &key, double va
 
 // Ginger: per-object Parameter Sweep - bring every swept parameter back to its profile
 // value: writer and gcode-config parameters are restored directly (their profile value
-// is remembered the first time the key is seen, before anything overrode it), ERS
-// parameters through the returned ";_ERS_SWEEP default" tag (empty when none is swept).
+// is remembered the first time the key is seen, before anything overrode it), screw-law
+// knobs through the returned ";_ERS_SWEEP default" tag (empty when none is swept).
 std::string GCode::restore_swept_defaults(const Print &print)
 {
-    bool need_ers_reset = false;
+    bool need_law_reset = false;
     for (const Calib_Params &p : print.calib_params()) {
-        if (calib_is_ers_param(p.sweep_param)) {
-            need_ers_reset = true;
+        if (calib_is_law_param(p.sweep_param)) {
+            need_law_reset = true;
             continue;
         }
         const bool is_writer = calib_is_writer_param(p.sweep_param);
@@ -3634,12 +3771,12 @@ std::string GCode::restore_swept_defaults(const Print &print)
             m_sweep_gcode_overrides.erase(p.sweep_param);
         }
     }
-    return need_ers_reset ? std::string(";_ERS_SWEEP default\n") : std::string();
+    return need_law_reset ? std::string(";_ERS_SWEEP default\n") : std::string();
 }
 
 // Ginger: per-object Parameter Sweep. Called at each object change inside a layer:
-// activates the object's swept value (writer parameters directly, ERS parameters via a
-// ;_ERS_SWEEP tag consumed by the PressureEqualizer) and restores the profile values
+// activates the object's swept value (writer parameters directly, screw-law knobs via a
+// ;_ERS_SWEEP tag consumed by the PelletScrewLaw stage) and restores the profile values
 // for objects that have no sweep of their own - a previous instance in the same layer
 // may have left another object's value active.
 std::string GCode::apply_per_object_sweep(const Print &print, const PrintObject &print_object)
@@ -3675,13 +3812,35 @@ std::string GCode::apply_per_object_sweep(const Print &print, const PrintObject 
             }
             gcode += std::string("; Calib_Param_Sweep: layer: ") + std::to_string(obj_layer_idx) +
                      ", object: " + model_object->name + ", " + cp->sweep_param + ": " + valbuf + "\n";
-        } else if (calib_is_ers_param(cp->sweep_param)) {
-            // This object's tag replaces the "default" reset from above.
-            gcode = std::string(";_ERS_SWEEP obj=") + std::to_string(obj_id) + " " +
-                    cp->sweep_param + "=" + valbuf + "\n";
+        } else if (calib_is_law_param(cp->sweep_param)) {
+            // After the "default" reset from above: the tag sets only this object's knob, the
+            // other one must not keep the value swept by the previous object of the layer.
+            gcode += std::string("; Calib_Param_Sweep: layer: ") + std::to_string(obj_layer_idx) + ", object: " +
+                    model_object->name + ", " + cp->sweep_param + ": " + valbuf + "\n" +
+                    ";_ERS_SWEEP obj=" + std::to_string(obj_id) + " " + cp->sweep_param + "=" + valbuf + "\n";
         }
     }
     return gcode;
+}
+
+// first_point() / last_point() of a collection follow entities.front() / back() down to a path. An
+// empty collection on either chain (tree support leaves some) has no end points: the single-path
+// router must not take it as a unit, or asking for its ends reads past an empty vector.
+static bool sp_entity_has_ends(const ExtrusionEntity *e)
+{
+    const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e);
+    return c == nullptr ||
+           (! c->entities.empty() && sp_entity_has_ends(c->entities.front()) && sp_entity_has_ends(c->entities.back()));
+}
+// Appends `e` if it has end points, otherwise the parts of it that do: empty collections drop out,
+// every extrusion stays.
+static void sp_append_entities_with_ends(const ExtrusionEntity *e, std::vector<const ExtrusionEntity *> &out)
+{
+    if (sp_entity_has_ends(e))
+        out.push_back(e);
+    else if (const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e))
+        for (const ExtrusionEntity *ch : c->entities)
+            sp_append_entities_with_ends(ch, out);
 }
 
 // In sequential mode, process_layer is called once per each object and its copy,
@@ -3845,11 +4004,10 @@ LayerResult GCode::process_layer(
 
     // Ginger: layer-specific calibration G-code. Upstream removed the stock calibration
     // towers (PA/temp/VFA/retraction/input-shaping); the per-layer Parameter Sweep is
-    // Ginger's own calibration and stays. ERS parameters (slope, decel slope, min rate,
-    // ramp profile) are swept inside the PressureEqualizer post-processor; here we handle
-    // the parameters applied through the G-code writer config.
+    // Ginger's own calibration and stays. Writer / gcode-config parameters are applied here;
+    // the screw-law knobs are passed to the PelletScrewLaw stage with a ;_ERS_SWEEP tag.
     // Per-object sweeps are applied at each object change instead (see
-    // apply_per_object_sweep()); at the layer change we only reset the ERS parameters
+    // apply_per_object_sweep()); at the layer change we only reset the swept parameters
     // to the profile values, so skirt/brim/wipe tower printed before the first object
     // never inherit the previous object's swept value.
     if (print.calib_mode() == CalibMode::Calib_Param_Sweep) {
@@ -3868,6 +4026,11 @@ LayerResult GCode::process_layer(
                     m_sweep_gcode_overrides.set_key_value(cp->sweep_param, sweep_gcode_config_option(cp->sweep_param, value));
                 }
                 sprintf(buf, "; Calib_Param_Sweep: layer: %d, %s: %g\n", m_layer_index, cp->sweep_param.c_str(), value);
+                gcode += buf;
+            } else if (calib_is_law_param(cp->sweep_param)) {
+                const double value = calib_sweep_value_for_layer(*cp, m_layer_index, size_t(m_layer_count));
+                sprintf(buf, "; Calib_Param_Sweep: layer: %d, %s: %g\n;_ERS_SWEEP %s=%g\n", m_layer_index,
+                        cp->sweep_param.c_str(), value, cp->sweep_param.c_str(), value);
                 gcode += buf;
             }
         } else {
@@ -4019,8 +4182,13 @@ LayerResult GCode::process_layer(
                 return r->has_extrusions() && r->region().config().enable_overhang_speed;
             });
             if (enable_overhang_speed) {
+                // Ginger: one support per object layer, the strictest asked by its regions
+                OverhangMeasuredOn wall_support = omoOutline;
+                for (const LayerRegion *r : regions)
+                    if (r->has_extrusions() && r->region().config().enable_overhang_speed)
+                        wall_support = std::max(wall_support, r->region().config().overhang_measured_on.value);
                 m_extrusion_quality_estimator.prepare_for_new_layer(layer_to_print.original_object,
-                                                                    layer_to_print.object_layer);
+                                                                    layer_to_print.object_layer, wall_support);
             }
         }
     }
@@ -4437,6 +4605,21 @@ LayerResult GCode::process_layer(
                     ExtrusionRole support_extrusion_role = instance_to_print.object_by_extruder.support_extrusion_role;
                     bool is_overridden = support_extrusion_role == erSupportMaterialInterface ? support_intf_overridden : support_overridden;
                     if (is_overridden == (print_wipe_extrusions != 0)) {
+                        // Ginger (2026-09-27): parte di Seam position = Minimum travels (era continuous_path_mode).
+                        if (m_config.seam_position.value == spMinimumTravels && ! print_wipe_extrusions) {
+                            // Ginger: il support stampato PRIMA delle isole costava ogni layer il viaggio
+                            // fine-oggetto -> support e poi support -> seam del wall. Rimandato: ogni
+                            // entita' e' una tappa del giro delle isole (sotto); il resto a fine layer.
+                            m_sp_support_coll = instance_to_print.object_by_extruder.support;
+                            m_sp_support_role = support_extrusion_role;
+                            m_sp_support_ents.clear();
+                            for (const ExtrusionEntity *se : m_sp_support_coll->entities) {
+                                const ExtrusionRole r = se->role();
+                                if (r == support_extrusion_role || (support_extrusion_role == erMixed && r != erIroning))
+                                    sp_append_entities_with_ends(se, m_sp_support_ents);
+                            }
+                            m_sp_support_done.assign(m_sp_support_ents.size(), 0);
+                        } else {
                         gcode += this->extrude_support(
                             // support_extrusion_role is erSupportMaterial, erSupportTransition, erSupportMaterialInterface or erMixed for all extrusion paths.
                             *instance_to_print.object_by_extruder.support, support_extrusion_role);
@@ -4444,6 +4627,7 @@ LayerResult GCode::process_layer(
                         // Make sure ironing is the last
                         if (support_extrusion_role == erMixed || support_extrusion_role == erSupportMaterialInterface) {
                             gcode += this->extrude_support(*instance_to_print.object_by_extruder.support, erIroning);
+                        }
                         }
                     }
 
@@ -4459,12 +4643,19 @@ LayerResult GCode::process_layer(
                 // Per-island candidate point cloud (downsampled extrusion points) for the travel tour,
                 // so the order uses the real nearest approach to each island instead of a centroid.
                 std::vector<std::vector<Point>> island_cand(islands.size());
+                // An island can be EMPTY (a sliver whose walls and fill were all dropped): it still
+                // sits in the list, but it prints nothing - its fallback candidate (last_pos) must
+                // never become a look-ahead target, or the seam orientation optimizes toward a
+                // phantom (measured: the phantom target fell exactly on the arrival point, tied the
+                // anchor cost and flipped the infill entry to the far end - 252mm of travel).
+                std::vector<char> island_real(islands.size(), 0);
                 for (size_t i = 0; i < islands.size(); ++ i) {
                     Points pts;
                     for (const ObjectByExtruder::Island::Region &reg : islands[i].by_region)
                         for (const ExtrusionEntitiesPtr *lst : { &reg.perimeters, &reg.infills })
                             for (const ExtrusionEntity *ee : *lst)
                                 ee->collect_points(pts);
+                    island_real[i] = ! pts.empty();
                     // Cap to ~32 points per island by striding (keeps the tour cheap, still captures extent).
                     const size_t cap    = 32;
                     const size_t stride = pts.empty() ? 1 : std::max<size_t>(1, pts.size() / cap);
@@ -4475,13 +4666,82 @@ LayerResult GCode::process_layer(
                         island_cand[i].emplace_back(this->last_pos());
                 }
                 std::vector<Point>        island_entry;
-                const std::vector<size_t> island_order = order_islands_tour(island_cand, this->last_pos(), island_entry);
-
+                std::vector<Point>        next_layer_island_pts;
+                // Ginger (2026-09-27): lo sguardo al layer sopra e' parte di Minimum travels (era continuous_path_mode).
+                if (m_config.seam_position.value == spMinimumTravels && m_layer != nullptr && m_layer->upper_layer != nullptr) {
+                    Points pts;
+                    for (const LayerRegion *lr : m_layer->upper_layer->regions())
+                        for (const ExtrusionEntity *e : lr->perimeters.entities)
+                            e->collect_points(pts);
+                    const size_t stride = pts.empty() ? 1 : std::max<size_t>(1, pts.size() / 256);
+                    for (size_t k = 0; k < pts.size(); k += stride)
+                        next_layer_island_pts.emplace_back(pts[k]);
+                }
+                // Ginger Minimum travels: ogni albero di support e' una TAPPA del giro delle isole, stampata intera
+                // fra un'isola e l'altra (indici da n_islands in su). Stampato dal walk del muro sospendeva il muro a
+                // meta' giro e ci tornava dopo tutti gli alberi; agganciato al router dell'infill dell'isola piu'
+                // vicina, il router visitava tutti gli alberi del layer e tornava indietro a finire l'infill.
+                // Al primo layer il support resta a fine layer: il brim dell'oggetto si stampa all'arrivo sulla
+                // prima isola, e una tappa prima di quella metterebbe il support sul piano prima del brim.
+                const size_t        n_islands = islands.size();
+                std::vector<size_t> support_stop; // tappa extra -> indice in m_sp_support_ents
+                if (m_sp_support_coll != nullptr && ! first_layer) {
+                    for (size_t k = 0; k < m_sp_support_ents.size(); ++ k) {
+                        Points pts;
+                        m_sp_support_ents[k]->collect_points(pts);
+                        if (pts.empty())
+                            continue;
+                        const size_t stride = std::max<size_t>(1, pts.size() / 32);
+                        std::vector<Point> cand;
+                        for (size_t q = 0; q < pts.size(); q += stride)
+                            cand.emplace_back(pts[q]);
+                        island_cand.emplace_back(std::move(cand));
+                        island_real.emplace_back(1);
+                        support_stop.emplace_back(k);
+                    }
+                }
+                std::vector<size_t> island_order = order_islands_tour(island_cand, this->last_pos(), island_entry,
+                                                                      next_layer_island_pts.empty() ? nullptr : &next_layer_island_pts);
                 for (size_t island_seq = 0; island_seq < island_order.size(); ++ island_seq) {
+                    // Con tappe di support il giro si RIPIANIFICA dalla posizione vera della testa a ogni tappa: il giro
+                    // tratta un'isola come un punto (uscita = entrata), ma da un'isola grande si esce dall'altra parte, e un
+                    // albero messo "subito dopo" poteva stare a centinaia di mm.
+                    // Solo nei layer con tappe di support: gli altri restano col giro di sempre.
+                    if (! support_stop.empty() && island_seq > 0 && island_order.size() - island_seq > 1) {
+                        const std::vector<size_t> rest(island_order.begin() + island_seq, island_order.end());
+                        std::vector<std::vector<Point>> sub;
+                        sub.reserve(rest.size());
+                        for (size_t r : rest)
+                            sub.emplace_back(island_cand[r]);
+                        std::vector<Point> sub_entry;
+                        const std::vector<size_t> sub_order = order_islands_tour(sub, this->last_pos(), sub_entry,
+                                                                                 next_layer_island_pts.empty() ? nullptr : &next_layer_island_pts);
+                        for (size_t j = 0; j < sub_order.size(); ++ j)
+                            island_order[island_seq + j] = rest[sub_order[j]];
+                        for (size_t j = 0; j < rest.size(); ++ j)
+                            island_entry[rest[j]] = sub_entry[j];
+                    }
+                    if (island_order[island_seq] >= n_islands) {
+                        // tappa di support (un albero): stampato qui, fra un'isola e l'altra
+                        const size_t k = support_stop[island_order[island_seq] - n_islands];
+                        if (! m_sp_support_done[k]) {
+                            m_sp_support_done[k] = 1;
+                            if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                                std::fprintf(stderr, "[SPSUP] z=%.1f support: albero %zu come tappa %zu del giro\n",
+                                             m_layer ? m_layer->print_z : -1., k, island_seq);
+                            gcode += this->extrude_support_entities(ExtrusionEntitiesPtr{ const_cast<ExtrusionEntity *>(m_sp_support_ents[k]) }, nullptr);
+                        }
+                        continue;
+                    }
                     ObjectByExtruder::Island &island = islands[island_order[island_seq]];
-                    // Look-ahead target for seam orientation: the entry point of the NEXT island in the tour.
-                    const Point* next_island_target = (island_seq + 1 < island_order.size()) ?
-                        &island_entry[island_order[island_seq + 1]] : nullptr;
+                    // Look-ahead target for seam orientation: the entry point of the NEXT REAL island
+                    // in the tour (empty sliver islands print nothing and make no valid target).
+                    const Point* next_island_target = nullptr;
+                    for (size_t seq = island_seq + 1; seq < island_order.size(); ++ seq)
+                        if (island_real[island_order[seq]]) {
+                            next_island_target = &island_entry[island_order[seq]];
+                            break;
+                        }
                     const auto& by_region_specific = is_anything_overridden ? island.by_region_per_copy(by_region_per_copy_cache, static_cast<unsigned int>(instance_to_print.instance_id), extruder_id, print_wipe_extrusions != 0) : island.by_region;
                     //BBS: add brim by obj by extruder
                     if (first_layer) {
@@ -4540,6 +4800,23 @@ LayerResult GCode::process_layer(
                     }
                     // ironing
                     gcode += this->extrude_infill(print,by_region_specific, true);
+                }
+                // Ginger: support rimasto (primo layer, o fermata non stampata): a fine layer.
+                if (m_sp_support_coll != nullptr) {
+                    ExtrusionEntitiesPtr rest;
+                    for (size_t k = 0; k < m_sp_support_ents.size(); ++ k)
+                        if (! m_sp_support_done[k])
+                            rest.push_back(const_cast<ExtrusionEntity *>(m_sp_support_ents[k]));
+                    if (! rest.empty()) {
+                        if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                            std::fprintf(stderr, "[SPSUP] z=%.1f support: %zu entita' restanti stampate a fine layer\n", m_layer ? m_layer->print_z : -1., rest.size());
+                        gcode += this->extrude_support_entities(rest, nullptr);
+                    }
+                    if (m_sp_support_role == erMixed || m_sp_support_role == erSupportMaterialInterface)
+                        gcode += this->extrude_support(*m_sp_support_coll, erIroning);
+                    m_sp_support_coll   = nullptr;
+                    m_sp_support_ents.clear();
+                    m_sp_support_done.clear();
                 }
 
                 if (this->config().gcode_label_objects) {
@@ -4621,6 +4898,24 @@ LayerResult GCode::process_layer(
 void GCode::apply_print_config(const PrintConfig &print_config)
 {
     m_writer.apply_print_config(print_config);
+    {
+        // Ginger: hand the bed outline to the writer so it can refuse a spiral lift whose helix
+        // would leave it. printable_area / bed_exclude_area live in plate coordinates, which is the
+        // same space the writer emits once the plate offset is subtracted.
+        auto to_polygon = [](const Pointfs &pts) {
+            Polygon out;
+            if (pts.size() >= 3) {
+                out.points.reserve(pts.size());
+                for (const Vec2d &pt : pts)
+                    out.points.emplace_back(Point::new_scale(pt.x(), pt.y()));
+            }
+            return out;
+        };
+        Polygons excluded;
+        if (Polygon area = to_polygon(print_config.bed_exclude_area.values); ! area.points.empty())
+            excluded.emplace_back(std::move(area));
+        m_writer.set_spiral_lift_area(to_polygon(print_config.printable_area.values), excluded);
+    }
     m_config.apply(print_config);
     m_scaled_resolution = scaled<double>(print_config.resolution.value);
     m_enable_exclude_object = m_config.exclude_object;
@@ -4733,8 +5028,13 @@ std::string GCode::change_layer(coordf_t print_z)
     coordf_t z = print_z + m_config.z_offset.value;  // in unscaled coordinates
     if (EXTRUDER_CONFIG(retract_when_changing_layer) && m_writer.will_move_z(z)) {
         LiftType lift_type = this->to_lift_type(ZHopType(EXTRUDER_CONFIG(z_hop_types)));
+        // Pellet screw law (Ginger): vertical lift only (a spiral / slope lift starts moving while the nozzle is still low)
+        if (PelletScrewLaw::enabled(m_config))
+            lift_type = LiftType::NormalLift;
         //BBS: force to use SpiralLift when change layer if lift type is auto
-        gcode += this->retract(false, false, ZHopType(EXTRUDER_CONFIG(z_hop_types)) == ZHopType::zhtAuto ? LiftType::SpiralLift : lift_type);
+        else if (ZHopType(EXTRUDER_CONFIG(z_hop_types)) == ZHopType::zhtAuto)
+            lift_type = LiftType::SpiralLift;
+        gcode += this->retract(false, false, lift_type);
     }
 
     m_writer.add_object_change_labels(gcode);
@@ -4782,6 +5082,31 @@ static std::unique_ptr<EdgeGrid::Grid> calculate_layer_edge_grid(const Layer& la
     return out;
 }
 
+// Ginger single-path: true while the LAST wall of an island is emitted pinned to the infill
+// entry. That seam is the wall->infill JUNCTION, not a free-standing scar: the scarf/seam-slope
+// taper would park the wall end ~4mm short of it (measured 5.05mm constant wall->infill gap on
+// the stool, scarf profile "all"), so the slope is suppressed for that one loop and the plain
+// seam_gap clip applies. File-static on purpose: G-code generation is serial, and a GCode member
+// would change the GCode.hpp layout (stale-obj ABI hazard on incremental MSBuild).
+static bool s_single_path_hook_loop = false;
+
+// Ginger (2026-09-07): tour dell'infill pianificato dal blocco seam (extrude_infill_routed in modo
+// piano); l'emissione lo riusa tale e quale se parte entro pochi mm dall'inizio pianificato.
+// Altrimenti ricostruiva il tour dalla posizione reale di fine muro (spostata dal seam gap) e
+// trovava un tour diverso a pari costo che partiva con un salto di 88-153 mm invece di 0.
+struct SinglePathPlannedTour { Point start; std::vector<std::pair<const ExtrusionEntity *, bool>> stops; bool valid = false; double cost = 0.; };
+static SinglePathPlannedTour s_single_path_planned_tour;
+
+// Ginger (il "buco dei muri"): unita' di riempimento che stampa la CAMMINATA
+// DEL MURO, sospendendosi al vertice piu' vicino, invece del router dopo. Con piu' muri il
+// riempimento si spezza in due aree lontane (misurato: 3 muri sullo stool, un salto di 163 mm per
+// layer, uno per layer, su 277 layer) mentre il muro passa accanto a tutte e due, a 3 mm. Il muro
+// e' l'unico ponte disponibile, ma va speso PRIMA: quando tocca al riempimento, di muro non ne
+// resta. Qui le fermate del tour pianificato che convengono si tolgono al router e diventano
+// contatti del walk. Lista svuotata prima di ogni piano.
+static std::vector<const ExtrusionEntity *> s_sp_infill_walked; // candidate scelte dal piano
+static std::vector<const ExtrusionEntity *> s_sp_infill_done;   // stampate davvero dal walk
+
 std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, double speed, const ExtrusionEntitiesPtr& region_perimeters, const Point* start_point)
 {
     
@@ -4802,20 +5127,29 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     // or, if `start_point` is specified, start the loop at point closest to it
     Point last_pos = start_point ? *start_point : this->last_pos();
     float seam_overhang = std::numeric_limits<float>::lowest();
-    if (start_point && description == "perimeter" && !m_config.spiral_mode) {
-        // Ginger single-path infill (single_path_mode): the caller forces the wall seam to the
-        // infill connection point so the wall ends right where the infill begins -> (near) zero
-        // wall->infill travel. Bypass the SeamPlacer entirely; the cosmetic seam position is
-        // intentionally overridden in favour of a travel-free transition (critical on pellet printers).
-        loop.split_at(*start_point, false);
-    } else if (!m_config.spiral_mode && description == "perimeter") {
+    if (!m_config.spiral_mode && description == "perimeter") {
         assert(m_layer != nullptr);
-        m_seam_placer.place_seam(m_layer, loop, last_pos, seam_overhang);
+        // Ginger: il punto imposto dal piano di Minimum travels (fine muro = inizio riempimento, travel
+        // zero) NON apre piu' il loop qui scavalcando il SeamPlacer: si passa a place_seam, che lo
+        // riconosce come politica "minimum travels" (seam_position). La decisione resta di chi
+        // possiede il percorso, ma e' visibile da dentro il SeamPlacer invece che aggirarlo.
+        m_seam_placer.place_seam(m_layer, loop, last_pos, seam_overhang, start_point);
     } else
         loop.split_at(last_pos, false);
 
     const auto seam_scarf_type = m_config.seam_slope_type.value;
+    // Ginger: la seam viene dalla politica di travel quando e' stata appuntata a una giunzione
+    // (s_single_path_hook_loop) OPPURE quando l'utente ha scelto "minimum travels" da solo. In
+    // entrambi i casi lo scarf va soppresso, per due ragioni diverse: appuntata, la sua rampa
+    // finirebbe il muro prima della giunzione e rimetterebbe il travel; scelta da sola,
+    // place_seam esce senza consultare il proprio modello e quindi senza calcolare `overhang`,
+    // che resta a lowest() - il test su scarf_overhang_threshold passerebbe SEMPRE e lo scarf
+    // finirebbe anche sulle seam a sbalzo, dove chi l'ha acceso non lo vuole.
+    const bool seam_from_travel_policy = s_single_path_hook_loop ||
+        (m_layer != nullptr && m_layer->object()->config().seam_position.value == spMinimumTravels);
     bool enable_seam_slope = ((seam_scarf_type == SeamScarfType::External && !is_hole) || seam_scarf_type == SeamScarfType::All) &&
+        ! seam_from_travel_policy &&
+        ! PelletScrewLaw::enabled(m_config) &&   // Ginger: the law owns the seam (takeover; also object / part overrides)
         !m_config.spiral_mode &&
         (loop.role() == erExternalPerimeter || (loop.role() == erPerimeter && m_config.seam_slope_inner_walls)) &&
         layer_id() > 0;
@@ -4858,7 +5192,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     // If region perimeters size not greater than or equal to 2, then skip the wipe inside move as we will extrude in mid air
     // as no neighbouring perimeter exists. If an internal perimeter exists, we should find 2 perimeters touching the de-retraction point
     // 1 - the currently printed external perimeter and 2 - the neighbouring internal perimeter.
-    if (m_config.wipe_before_external_loop.value && !paths.empty() && paths.front().size() > 1 && paths.back().size() > 1 && paths.front().role() == erExternalPerimeter && region_perimeters.size() > 1) {
+    if (m_config.wipe_before_external_loop.value && !PelletScrewLaw::enabled(m_config) && !paths.empty() && paths.front().size() > 1 && paths.back().size() > 1 && paths.front().role() == erExternalPerimeter && region_perimeters.size() > 1) {
         const bool is_full_loop_ccw = loop.polygon().is_counter_clockwise();
         bool is_hole_loop = (loop.loop_role() & ExtrusionLoopRole::elrHole) != 0; // loop.make_counter_clockwise();
         const double nozzle_diam = nozzle_diameter;
@@ -4949,7 +5283,12 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     if (total_multipath_length > 0.0)
         m_multi_flow_segment_path_average_mm3_per_mm = weighted_sum_mm3_per_mm / total_multipath_length;
     // Orca: end of multipath average mm3_per_mm value calculation
-    
+
+    // Ginger: closed loop for the pellet screw law stop exit (strappo, PelletScrewLaw::plan_strappo): the material is on
+    // the left of the print direction for a CCW contour or a CW hole, on the right otherwise.
+    if (PelletScrewLaw::enabled(m_config))
+        gcode += std::string(";_ERS_PATH loop=1 side=") + (is_hole == loop.is_counter_clockwise() ? "R" : "L") + "\n";
+
     if (!enable_seam_slope) {
         for (ExtrusionPaths::iterator path = paths.begin(); path != paths.end(); ++path) {
             gcode += this->_extrude(*path, description, speed_for_path(*path));
@@ -5019,7 +5358,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     }
 
     // make a little move inwards before leaving loop
-    if (m_config.wipe_on_loops.value && paths.back().role() == erExternalPerimeter && m_layer != NULL && m_config.wall_loops.value > 1 && paths.front().size() >= 2 && paths.back().polyline.points.size() >= 3) {
+    if (m_config.wipe_on_loops.value && !PelletScrewLaw::enabled(m_config) && paths.back().role() == erExternalPerimeter && m_layer != NULL && m_config.wall_loops.value > 1 && paths.front().size() >= 2 && paths.back().polyline.points.size() >= 3) {
         // detect angle between last and first segment
         // the side depends on the original winding order of the polygon (inwards for contours, outwards for holes)
         //FIXME improve the algorithm in case the loop is tiny.
@@ -5148,11 +5487,17 @@ std::string GCode::extrude_path(ExtrusionPath path, std::string description, dou
 // `consider`. Roles whose infill can be hooked: sparse (erInternalInfill, connected into one
 // path/loop) plus the solid surfaces (internal solid, top, bottom). Bridges and ironing are excluded
 // (special flow / finishing pass).
+// Roles whose infill may be hooked to a wall seam: sparse plus the solid surfaces. Bridges and
+// ironing are excluded (special flow / finishing pass) - pinning the seam onto one of those puts
+// the wall's start on a pass the infill router will not begin at.
+static bool sp_role_connectable(ExtrusionRole r)
+{
+    return r == erInternalInfill || r == erSolidInfill || r == erTopSolidInfill || r == erBottomSurface;
+}
+
 static void for_each_infill_connection_candidate(const ExtrusionEntitiesPtr &infills, const std::function<void(const Point &entry, const Point &exit)> &consider)
 {
-    auto is_connectable = [](ExtrusionRole r) {
-        return r == erInternalInfill || r == erSolidInfill || r == erTopSolidInfill || r == erBottomSurface;
-    };
+    auto is_connectable = [](ExtrusionRole r) { return sp_role_connectable(r); };
     std::function<void(const ExtrusionEntity*)> visit = [&](const ExtrusionEntity *ee) {
         if (const auto *eec = dynamic_cast<const ExtrusionEntityCollection*>(ee)) {
             // A no_sort collection of a connectable role (monotonic solid/top/bottom) is ONE ordered
@@ -5161,6 +5506,11 @@ static void for_each_infill_connection_candidate(const ExtrusionEntitiesPtr &inf
             // sequence end. Do NOT recurse into the leaves, or the anchor could grab a mid-sequence line
             // end and the chainer would still begin at first_point -> a real wall->infill travel.
             if (eec->no_sort && ! eec->entities.empty() && is_connectable(eec->entities.front()->role())) {
+                if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                    std::fprintf(stderr, "[SPHOOK] no_sort unit n=%zu first=(%.1f,%.1f) last=(%.1f,%.1f)\n",
+                                 eec->entities.size(),
+                                 eec->first_point().x() * SCALING_FACTOR, eec->first_point().y() * SCALING_FACTOR,
+                                 eec->last_point().x() * SCALING_FACTOR, eec->last_point().y() * SCALING_FACTOR);
                 consider(eec->first_point(), eec->last_point());
                 return;
             }
@@ -5186,15 +5536,98 @@ static void for_each_infill_connection_candidate(const ExtrusionEntitiesPtr &inf
         visit(ee);
 }
 
-static bool infill_connection_anchor(const ExtrusionEntitiesPtr &infills, const Point &from, const Point *to, Point &out)
+// Ginger: la catena fra layer va chiusa IN AVANTI -
+// l'EXIT dell'infill di questo layer deve cadere dove il layer successivo vorra' la seam del
+// wall (cioe' vicino a un entry del suo infill, gia' calcolato). `next_pts` = candidati entry
+// del layer sopra; il costo di ogni (entry,exit) include la distanza exit -> piu' vicino.
+static double dist_to_nearest(const Point &p, const Points &pts)
 {
+    double best = 0.;
+    if (pts.empty())
+        return best;
+    best = std::numeric_limits<double>::max();
+    for (const Point &q : pts)
+        best = std::min(best, (q - p).cast<double>().norm());
+    return best;
+}
+
+static bool infill_connection_anchor(const ExtrusionEntitiesPtr &infills, const Point &from, const Point *to, Point &out, const Points *next_pts = nullptr)
+{
+    // Ginger (layer 1): con DUE path aperti nell'isola
+    // il verso del primo decide il travel verso il secondo - il costo deve includere il salto
+    // exit->entry successivo, e la seam del muro va sullo start del verso scelto. Caso esatto
+    // a 2 unita' aperte: enumerazione completa (2 versi x 2 ordini).
+    {
+        struct OpenUnit { Point a, b; };
+        std::vector<OpenUnit> units;
+        bool only_open = true;
+        std::function<void(const ExtrusionEntity*)> scan = [&](const ExtrusionEntity *ee) {
+            if (const auto *eec = dynamic_cast<const ExtrusionEntityCollection*>(ee)) {
+                if (eec->no_sort) { only_open = false; return; }
+                for (const ExtrusionEntity *c : eec->entities) scan(c);
+                return;
+            }
+            if (dynamic_cast<const ExtrusionLoop*>(ee) != nullptr) { only_open = false; return; }
+            // Ginger (2026-08-29, code review): stesso filtro di ruolo del percorso generale.
+            // Senza, una regione con un path sparse aperto piu' un bridge (o l'ironing, o un
+            // gap fill) cadeva in questo ramo e la seam del muro finiva puntata sulla passata
+            // di finitura - che il router dell'infill non usa come partenza.
+            if (! sp_role_connectable(ee->role()))
+                return;
+            units.push_back({ ee->first_point(), ee->last_point() });
+        };
+        for (const ExtrusionEntity *ee : infills) scan(ee);
+        if (only_open && units.size() == 2) {
+            // Lessicografico: prima il SALTO fra le due unita' (interrompe l'estrusione in
+            // mezzo al pezzo: transizione ERS + ripartenza), poi arrivo+uscita. Sul layer 1
+            // dello stool: il minimo-somma teneva 378mm in mezzo; cosi' il salto scende a
+            // ~18mm e il residuo si sposta all'arrivo, dove il flusso e' gia' interrotto.
+            double best_hop = std::numeric_limits<double>::max();
+            double best_rest = std::numeric_limits<double>::max();
+            Point  pick;
+            for (int first = 0; first < 2; ++ first)
+                for (int d1 = 0; d1 < 2; ++ d1)
+                    for (int d2 = 0; d2 < 2; ++ d2) {
+                        const OpenUnit &u1 = units[first];
+                        const OpenUnit &u2 = units[1 - first];
+                        const Point &e1 = d1 ? u1.b : u1.a, &x1 = d1 ? u1.a : u1.b;
+                        const Point &e2 = d2 ? u2.b : u2.a, &x2 = d2 ? u2.a : u2.b;
+                        const double hop  = (e2 - x1).cast<double>().norm();
+                        double       rest = (e1 - from).cast<double>().norm();
+                        if (to)
+                            rest += (*to - x2).cast<double>().norm();
+                        if (next_pts)
+                            rest += dist_to_nearest(x2, *next_pts);
+                        if (hop < best_hop - scale_(0.5) ||
+                            (hop < best_hop + scale_(0.5) && rest < best_rest)) {
+                            best_hop = std::min(best_hop, hop); best_rest = rest; pick = e1;
+                        }
+                    }
+            if (best_hop < std::numeric_limits<double>::max()) {
+                out = pick;
+                return true;
+            }
+        }
+    }
     bool   found     = false;
     double best_cost = std::numeric_limits<double>::max();
+    double best_near = std::numeric_limits<double>::max();
+    // Tie-break on the IMMEDIATE leg: by the triangle inequality the look-ahead term can never
+    // make the far entry strictly cheaper (|far-t| - |near-t| <= |far-near|), so a tie means the
+    // total is the same either way - and then the near entry is the one that does not spend the
+    // whole mouth as an up-front travel. Measured (stool L258, phantom empty island whose target
+    // fell exactly on the arrival point): the exact tie picked the far end, 252mm of travel.
+    const double tie_eps = scale_(0.5);
     for_each_infill_connection_candidate(infills, [&](const Point &entry, const Point &exit) {
-        double cost = (entry - from).cast<double>().norm();
+        double d_near = (entry - from).cast<double>().norm();
+        double cost = d_near;
         if (to)
             cost += (exit - *to).cast<double>().norm();
-        if (cost < best_cost) { best_cost = cost; out = entry; found = true; }
+        if (next_pts)
+            cost += dist_to_nearest(exit, *next_pts);
+        if (cost < best_cost - tie_eps || (cost <= best_cost + tie_eps && d_near < best_near)) {
+            best_cost = std::min(best_cost, cost); best_near = d_near; out = entry; found = true;
+        }
     });
     return found;
 }
@@ -5214,10 +5647,177 @@ static bool infill_connection_min_cost(const ExtrusionEntitiesPtr &infills, cons
     return found;
 }
 
+// Ginger surface_start_at_wall: a concentric or spiral surface stored outside-in by FillBase
+// (order_surface_outside_in). It must be entered at its first entity, next to the outline: from the
+// other end it would start at the centre of the island. `spiral_only` keeps only Archimedean chords, whose
+// entry (the outer end of the spiral) is fixed by the geometry.
+static bool is_surface_from_wall(const ExtrusionEntityCollection &eec, const PrintRegionConfig &region_config, bool spiral_only)
+{
+    if (! region_config.surface_start_at_wall || ! eec.no_sort || eec.entities.empty())
+        return false;
+    auto ordered = [spiral_only](InfillPattern p) {
+        return p == ipArchimedeanChords || (! spiral_only && p == ipConcentric);
+    };
+    // The chain may start with gap fill, also inside a linked run (connect top / bottom surface): the
+    // surface role is the first other one.
+    ExtrusionRole role = erNone;
+    for (const ExtrusionEntity *ee : eec.entities) {
+        if (const auto *mp = dynamic_cast<const ExtrusionMultiPath *>(ee)) {
+            for (const ExtrusionPath &p : mp->paths)
+                if (p.role() != erGapFill) { role = p.role(); break; }
+        } else if (ee->role() != erGapFill)
+            role = ee->role();
+        if (role != erNone)
+            break;
+    }
+    return (role == erBottomSurface  && ordered(region_config.bottom_surface_pattern.value)) ||
+           (role == erTopSolidInfill && ordered(region_config.top_surface_pattern.value)) ||
+           (role == erSolidInfill    && ordered(region_config.internal_solid_infill_pattern.value));
+}
+
+static bool is_spiral_surface(const ExtrusionEntityCollection &eec, const PrintRegionConfig &region_config)
+{
+    return ! eec.entities.empty() && dynamic_cast<const ExtrusionLoop *>(eec.entities.front()) == nullptr &&
+           is_surface_from_wall(eec, region_config, true);
+}
+
+// Turning a spiral surface about the centre of its island moves its entry to any point of the rim, so the
+// spiral can start where the wall ended without moving the seam. The turned fill covers the same area only
+// where the area is invariant under the turn (a disc, a ring): checked by turning sample points of the fill
+// and requiring each to land within 3/4 of a line width of an original path or wall. The walls are part of
+// the reference because without gap fill the last spiral turn leaves a crescent up to one line wide
+// against them; they also give the centre, which the extent of the spiral alone misses by up to half a
+// line.
+class SpiralTurn {
+public:
+    SpiralTurn(const ExtrusionEntityCollection &eec, const ExtrusionEntitiesPtr &walls)
+    {
+        Lines  lines;
+        Points all;
+        Points wall_pts;
+        bool   arcs = false;
+        for (const ExtrusionEntity *w : walls) {
+            Points pts;
+            w->collect_points(pts);
+            for (size_t i = 1; i < pts.size(); ++ i)
+                if (pts[i - 1] != pts[i])
+                    lines.emplace_back(pts[i - 1], pts[i]);
+            if (dynamic_cast<const ExtrusionLoop *>(w) != nullptr && pts.size() > 2 && pts.front() != pts.back())
+                lines.emplace_back(pts.back(), pts.front()); // close the loop
+            append(wall_pts, std::move(pts));
+        }
+        auto take_path = [this, &arcs](const ExtrusionPath &path) {
+            arcs |= ! path.polyline.fitting_result.empty();
+            if (m_tol == 0. && path.role() != erGapFill)
+                m_tol = 0.75 * scale_(double(path.width));
+        };
+        for (const ExtrusionEntity *ee : eec.entities) {
+            if (const auto *path = dynamic_cast<const ExtrusionPath *>(ee))
+                take_path(*path);
+            else if (const auto *mp = dynamic_cast<const ExtrusionMultiPath *>(ee))
+                for (const ExtrusionPath &p : mp->paths)
+                    take_path(p);
+            else
+                arcs = true; // nothing else is expected in a spiral surface: leave it alone
+            Points pts;
+            ee->collect_points(pts);
+            for (size_t i = 1; i < pts.size(); ++ i)
+                if (pts[i - 1] != pts[i]) // a linked run repeats the joint point
+                    lines.emplace_back(pts[i - 1], pts[i]);
+            append(all, std::move(pts));
+        }
+        if (arcs || all.empty() || m_tol <= 0.)
+            return;
+        m_centre = BoundingBox(wall_pts.empty() ? all : wall_pts).center();
+        // The spiral starts from a hole about one line wide at its centre (filled only by gap fill): turned,
+        // the hole turns with it, so the samples within two line widths of the centre are not checked.
+        const double hole2 = sqr(2. * m_tol / 0.75);
+        const size_t stride = std::max<size_t>(1, all.size() / 4000);
+        for (size_t i = 0; i < all.size(); i += stride)
+            if ((all[i] - m_centre).cast<double>().squaredNorm() >= hole2)
+                m_samples.emplace_back(all[i]);
+        m_paths = AABBTreeLines::LinesDistancer<Line>(std::move(lines));
+        m_ok    = ! m_samples.empty(); // nothing outside the centre hole: no evidence that it may be turned
+    }
+
+    bool valid(double angle) const
+    {
+        if (! m_ok)
+            return false;
+        for (Point p : m_samples) {
+            p.rotate(angle, m_centre);
+            if (m_paths.distance_from_lines<false>(p) > m_tol)
+                return false;
+        }
+        return true;
+    }
+    // Invariant under any turn: the decision has to be taken before the wall, whose end is not known yet.
+    bool round() const
+    {
+        for (const double a : { 0.7, 1.9, 2.8, 3.9, 5.1 })
+            if (! valid(a))
+                return false;
+        return true;
+    }
+    // Turn that brings `entry` onto the direction of `target` as seen from the centre.
+    double angle_to(const Point &entry, const Point &target) const
+    {
+        const Vec2d e = (entry - m_centre).cast<double>();
+        const Vec2d t = (target - m_centre).cast<double>();
+        return std::atan2(t.y(), t.x()) - std::atan2(e.y(), e.x());
+    }
+    std::unique_ptr<ExtrusionEntityCollection> turned(const ExtrusionEntityCollection &eec, double angle) const
+    {
+        std::unique_ptr<ExtrusionEntityCollection> out(static_cast<ExtrusionEntityCollection *>(eec.clone()));
+        for (ExtrusionEntity *ee : out->entities) {
+            if (auto *path = dynamic_cast<ExtrusionPath *>(ee))
+                path->polyline.rotate(angle, m_centre);
+            else if (auto *mp = dynamic_cast<ExtrusionMultiPath *>(ee))
+                for (ExtrusionPath &p : mp->paths)
+                    p.polyline.rotate(angle, m_centre);
+        }
+        return out;
+    }
+
+private:
+    bool                                m_ok  = false;
+    double                              m_tol = 0.;
+    Point                               m_centre;
+    Points                              m_samples;
+    AABBTreeLines::LinesDistancer<Line> m_paths;
+};
+
+// Entry nearest to `from` among the island's spiral surfaces that cannot be turned (not round): the seam
+// of the last wall goes there instead, as the only way left to avoid a travel up to a diameter long.
+static bool spiral_surface_entry(const ExtrusionEntitiesPtr &infills, const ExtrusionEntitiesPtr &walls,
+                                 const PrintRegionConfig &region_config, const Point &from, Point &entry)
+{
+    double best = std::numeric_limits<double>::max();
+    for (const ExtrusionEntity *ie : infills) {
+        const auto *eec = dynamic_cast<const ExtrusionEntityCollection *>(ie);
+        if (eec == nullptr || ! is_spiral_surface(*eec, region_config) || SpiralTurn(*eec, walls).round())
+            continue;
+        const Point &p = eec->entities.front()->first_point();
+        if (const double d = (p - from).cast<double>().squaredNorm(); d < best) {
+            best  = d;
+            entry = p;
+        }
+    }
+    return best < std::numeric_limits<double>::max();
+}
+
 // Extrude perimeters: Decide where to put seams (hide or align seams).
 std::string GCode::extrude_perimeters(const Print &print, const std::vector<ObjectByExtruder::Island::Region> &by_region, bool is_first_layer, bool is_infill_first, const Point* next_island_target)
 {
+    GCodeSPProfile::Scope sp_prof_scope(GCodeSPProfile::phPerimeters);
     std::string gcode;
+    // Ginger (2026-09-27): le due liste del ponte muro->riempimento valgono per UN'isola. Prima si
+    // svuotavano solo all'inizio di un piano: l'isola seguente che arrivava al walk senza piano (nessun
+    // riempimento, o un anello prima dell'ultimo) trovava le fermate dell'isola precedente - anche del
+    // layer sotto - e le ristampava alla quota corrente. Misurato sullo stool a 3 muri: 292 m di sparse
+    // estruso due volte in 172 layer (il pezzo da ~1.85 m di ogni layer ripetuto nel successivo).
+    s_sp_infill_walked.clear();
+    s_sp_infill_done.clear();
     for (const ObjectByExtruder::Island::Region &region : by_region)
         if (! region.perimeters.empty()) {
             m_config.apply(print.get_print_region(&region - &by_region.front()).config());
@@ -5230,6 +5830,10 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             const bool should_print = is_first_layer ? !is_infill_first
                 : (m_config.is_infill_first == is_infill_first);
             if (!should_print) continue;
+            // Le fermate scelte dal piano di una regione le stampa il walk di QUELLA regione; il walk
+            // della regione dopo non deve vederle. Le gia' stampate invece restano fino alla fine
+            // dell'isola: servono al router di ogni regione per non ristamparle.
+            s_sp_infill_walked.clear();
 
             // Ginger single-path infill: minimize travel by SEAM PLACEMENT only (no connector, no
             // avoid-crossing detours). EVERY wall loop is started at the point CLOSEST to where the
@@ -5242,13 +5846,20 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             // wall->infill travel); that anchor is the infill point nearest the current position and,
             // when given, orients the infill exit toward the next island. last_pos() is re-read each
             // iteration, so it already reflects where the previous loop ended.
-            const bool single_path = m_config.single_path_mode;
+            // Ginger (2026-09-27): seam, ordine e walk dei muri sono Seam position = Minimum travels (era
+            // continuous_path_mode). seam_position e' per OGGETTO: la config di regione applicata sopra
+            // non lo tocca, quindi qui vale quella dell'oggetto applicata in process_layer.
+            const bool single_path = m_config.seam_position.value == spMinimumTravels;
             // Hook the last-printed wall onto the single-path infill ONLY when walls precede infill;
             // with is_infill_first the infill is already extruded, so there is nothing to hook to and
             // the wall is just chained by proximity like the others.
-            const bool hook_infill = single_path && ! is_infill_first && ! region.infills.empty();
+            // Ginger (2026-09-27): e il riempimento dev'essere instradato (route_infill). Il piano chiede
+            // al router da dove comincera' l'infill e toglie al router le fermate che fa stampare al muro:
+            // senza router il riempimento segue il concatenamento normale, il piano punterebbe nel posto
+            // sbagliato e le fermate passate al muro verrebbero stampate due volte.
+            const bool hook_infill = single_path && m_config.route_infill && ! is_infill_first && ! region.infills.empty();
 
-            // Ginger single_path_wall_ribs: the island's closed wall loops were PLANNED into one
+            // Ginger wall_ribs: the island's closed wall loops were PLANNED into one
             // walk with rib connectors back in PrintObject::generate_wall_ribs (which also carved
             // the rib corridors out of the fill surfaces and anchored each rib to the previous
             // layer so the columns are self-standing). Here we only consume the stored plan: a
@@ -5265,7 +5876,7 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             const ExtrusionEntitiesPtr*                 perimeters = &region.perimeters;
             // Even a single-loop island can carry a plan: a foundation buttress STUB spliced
             // into its wall (one-key merge), so the gate is on the plans, not the loop count.
-            if (single_path && m_config.single_path_wall_ribs && m_layer != nullptr &&
+            if (m_config.wall_ribs && m_layer != nullptr &&
                 ! m_layer->wall_ribs.empty() && ! region.perimeters.empty()) {
                 const std::vector<WallRibMerge> &merges = m_layer->wall_ribs;
                 std::vector<int> merge_of(region.perimeters.size(), -1);
@@ -5319,7 +5930,7 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                     // given back here, so a drop leaves the rib slots EMPTY - this has to stay a
                     // rare, loud fallback rather than a routine outcome.
                     if (ambiguous[m] != 0 || size_t(matched[m]) != merges[m].loop_keys.size()) {
-                        BOOST_LOG_TRIVIAL(warning) << "single_path_wall_ribs: planned merge "
+                        BOOST_LOG_TRIVIAL(warning) << "wall_ribs: planned merge "
                             << (ambiguous[m] != 0 ? "is ambiguous (two wall loops share a start vertex)"
                                                   : "only partially matched")
                             << " at z=" << (m_layer != nullptr ? m_layer->print_z : -1.)
@@ -5345,6 +5956,8 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                     // case still emits the single path it always did.
                     Lines                              src_lines;
                     std::vector<const ExtrusionPath *> src_owner;
+                    std::vector<float>                 src_w;      // Ginger: larghezza del segmento sorgente
+                    bool                               src_var = false;
                     const ExtrusionPath               *dom     = nullptr;
                     double                             dom_len = -1.;
                     for (size_t i = 0; i < region.perimeters.size(); ++ i)
@@ -5356,9 +5969,11 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                                         dom_len = plen;
                                         dom     = &p;
                                     }
+                                    src_var |= p.has_variable_width();
                                     for (size_t j = 1; j < p.polyline.points.size(); ++ j) {
                                         src_lines.emplace_back(p.polyline.points[j - 1], p.polyline.points[j]);
                                         src_owner.emplace_back(&p);
+                                        src_w.emplace_back(p.segment_width(j - 1));
                                     }
                                 }
                     if (dom == nullptr)
@@ -5393,7 +6008,16 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                             if (! same)
                                 start_path(attr, closed[j - 1]);
                             cur_path->polyline.points.emplace_back(closed[j]);
+                            // Ginger (2026-10-01): con sorgenti a larghezza variabile ogni segmento prende la
+                            // larghezza del segmento sorgente su cui sta (i raccordi nuovi: quella nominale).
+                            if (src_var)
+                                cur_path->widths.push_back(attr != nullptr ? src_w[size_t(line_idx)] : cur_path->width);
                         }
+                        if (src_var)
+                            for (ExtrusionPath &mp_ : merged->paths) {
+                                if (! mp_.has_variable_width()) mp_.widths.clear();
+                                mp_.update_nominal_from_widths();
+                            }
                     }
                     if (merged->paths.empty()) {
                         ExtrusionPath path(pth.role(), pth.mm3_per_mm, pth.width, pth.height);
@@ -5420,14 +6044,189 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                 }
             }
 
-            for (size_t i = 0; i < perimeters->size(); ++ i) {
-                const ExtrusionEntity* ee       = (*perimeters)[i];
-                const bool             is_last   = i + 1 == perimeters->size();
+            // Ginger (2026-09-07, figure plate 3, layer 127/183): le pareti a CORDONE SINGOLO (Arachne,
+            // pezzi aperti da 7-11 mm) stavano PRIMA del walk nella collezione e partivano per prime:
+            // il layer cominciava da loro (237 mm di travel) e il walk non era piu' "is_last", quindi
+            // niente seam libera. In single path: prima gli anelli chiusi (il walk con i rib), poi i
+            // pezzi aperti: quelli con un capo entro la portata del walk sono suoi contatti (stampati
+            // passandoci accanto, come per l'infill), gli altri dopo il walk, dal piu' vicino alla testa.
+            std::vector<const ExtrusionEntity*> emit_order;
+            std::vector<const ExtrusionEntity*> open_pieces;
+            for (const ExtrusionEntity *pe : *perimeters) {
+                if (single_path && dynamic_cast<const ExtrusionLoop*>(pe) == nullptr)
+                    open_pieces.push_back(pe);
+                else
+                    emit_order.push_back(pe);
+            }
+            // Ginger (2026-09-07, figure plate 3, layer 33): un ANELLO chiuso (forellino da 22 mm, a
+            // 4.6 mm dal loop) e' un contatto del walk come uno sperone: lo stampa il walk passandoci
+            // accanto (seam sul vertice di contatto) e si riprende. Assegnato in anticipo al primo
+            // anello del giro che lo sfiora (entro 4 cordoni), cosi' `is_last` sa che dopo il walk
+            // non resta nulla: prima il loop principale non era "ultimo", niente hook/piano e seam
+            // forzata nel rib a qualunque costo (226 mm di cambio layer).
+            std::vector<int> claimed_by(emit_order.size(), -1);
+            if (single_path)
+                for (size_t i = 0; i < emit_order.size(); ++ i) {
+                    const auto *li = dynamic_cast<const ExtrusionLoop *>(emit_order[i]);
+                    if (li == nullptr || li->paths.empty() || claimed_by[i] >= 0)
+                        continue;
+                    const double reach = 4. * scale_(double(li->paths.front().width));
+                    Points pi;
+                    li->collect_points(pi);
+                    for (size_t j = i + 1; j < emit_order.size(); ++ j) {
+                        if (claimed_by[j] >= 0) continue;
+                        const auto *lj = dynamic_cast<const ExtrusionLoop *>(emit_order[j]);
+                        if (lj == nullptr) continue;
+                        Points pj;
+                        lj->collect_points(pj);
+                        bool touching = false; // (`near` e' una macro di Windows)
+                        for (const Point &a : pi) {
+                            for (const Point &b : pj)
+                                if ((a - b).cast<double>().norm() <= reach) { touching = true; break; }
+                            if (touching) break;
+                        }
+                        if (touching)
+                            claimed_by[j] = int(i);
+                    }
+                }
+            for (size_t i = 0; i < emit_order.size(); ++ i) {
+                if (claimed_by[i] >= 0)
+                    continue; // stampato dentro il walk dell'anello che lo sfiora
+                const ExtrusionEntity* ee       = emit_order[i];
+                bool                   is_last  = true;
+                for (size_t k = i + 1; k < emit_order.size(); ++ k)
+                    if (claimed_by[k] < 0) { is_last = false; break; }
                 Point                  seam;
                 const Point*           seam_ptr = nullptr;
+                bool                   hook_pin = false;
                 if (single_path) {
                     const auto rib_it = rib_anchors_of.find(ee);
-                    // Ginger wall ribs: hide the SEAM inside a rib (Davide's "punto strategico").
+                    // Ginger (2026-09-07): piano del tour dell'infill (vedi extrude_infill_routed,
+                    // plan_start): il miglior punto di ingresso dell'infill dalla testa attuale. Candidato
+                    // "entry infill" nel ramo rib, seam diretta nel ramo hook.
+                    Point plan_seam;
+                    bool  planned = false;
+                    {
+                        static const bool tour_seam = SinglePathEnv::get().tour_seam;
+                        // Ginger (2026-09-08, figure con support, layer 178): anche con un'isola successiva
+                        // nello stesso layer si pianifica; la partenza del tour punta alla sua entrata.
+                        if (is_last && hook_infill && tour_seam) {
+                            ExtrusionEntitiesPtr ex;
+                            for (ExtrusionEntity *ie : region.infills)
+                                if (ie->role() != erIroning)
+                                    ex.emplace_back(ie);
+                            const Point h = this->last_pos();
+                            s_sp_infill_walked.clear();
+                            planned = ! ex.empty() && ! this->extrude_infill_routed(ex, "infill", &h, &plan_seam, nullptr, next_island_target).empty();
+                            // Fermate del tour che conviene far stampare al MURO: il walk ci passa
+                            // accanto, il router ci arriverebbe con un salto. Costo onesto: si
+                            // risparmiano i due salti del tour (entrata e uscita) meno il salto che
+                            // resta saltandola, e si paga la deviazione del walk (andata e ritorno
+                            // dal vertice, l'anello si entra e si lascia nello stesso punto).
+                            const auto *wl_plan = dynamic_cast<const ExtrusionLoop *>(ee);
+                            if (planned && s_single_path_planned_tour.valid && s_single_path_planned_tour.stops.size() >= 2 &&
+                                wl_plan != nullptr && ! wl_plan->paths.empty()) {
+                                const double bead  = scale_(double(wl_plan->paths.front().width));
+                                const double reach = 12. * bead;  // oltre, il ponte non e' il muro
+                                Points wall_pts;
+                                wl_plan->collect_points(wall_pts);
+                                // Campioni radi e uscita anticipata: qui serve solo capire QUALI fermate
+                                // valgono la pena, il conto vero lo fa la ripianificazione sotto. Con 256
+                                // campioni per fermata erano 65 mila distanze a coppia e il piano della
+                                // seam del knee passava da 3.2 a 5.9 s.
+                                auto sample = [](const ExtrusionEntity *e, Points &out) {
+                                    Points pts;
+                                    e->collect_points(pts);
+                                    const size_t stride = pts.empty() ? 1 : std::max<size_t>(1, pts.size() / 64);
+                                    for (size_t k = 0; k < pts.size(); k += stride) out.emplace_back(pts[k]);
+                                };
+                                const double close_enough = 0.5 * scale_(double(wl_plan->paths.front().width));
+                                auto dmin = [close_enough](const Points &a, const Points &b) {
+                                    double d = std::numeric_limits<double>::max();
+                                    for (const Point &p : a) {
+                                        for (const Point &q : b) d = std::min(d, (p - q).cast<double>().norm());
+                                        if (d <= close_enough)
+                                            break; // piu' vicino di cosi' non cambia la decisione
+                                    }
+                                    return d;
+                                };
+                                Points wall_s;
+                                {
+                                    const size_t stride = wall_pts.empty() ? 1 : std::max<size_t>(1, wall_pts.size() / 128);
+                                    for (size_t k = 0; k < wall_pts.size(); k += stride) wall_s.emplace_back(wall_pts[k]);
+                                }
+                                const auto &stops = s_single_path_planned_tour.stops;
+                                std::vector<Points> sp(stops.size());
+                                for (size_t k = 0; k < stops.size(); ++ k) sample(stops[k].first, sp[k]);
+                                std::vector<const ExtrusionEntity *> cand;
+                                double detour = 0.;
+                                for (size_t k = 1; k < stops.size(); ++ k) {
+                                    // solo anelli chiusi: si entrano e si lasciano nello stesso punto,
+                                    // quindi la deviazione del walk e' andata e ritorno e basta
+                                    if (dynamic_cast<const ExtrusionLoop *>(stops[k].first) == nullptr)
+                                        continue;
+                                    // e solo entita' di primo livello: quelle annidate non si possono
+                                    // togliere dalla lista per ripianificare
+                                    if (std::find(ex.begin(), ex.end(), stops[k].first) == ex.end())
+                                        continue;
+                                    const double d_wall = dmin(wall_s, sp[k]);
+                                    if (d_wall > reach)
+                                        continue;
+                                    const double d_in = dmin(sp[k - 1], sp[k]);
+                                    // Filtro economico PRIMA di pagare la ripianificazione (che su
+                                    // un'isola con tante unita' costa quanto il piano, 225 ms sul knee):
+                                    // il salto da togliere dev'essere lungo e il guadagno stimato
+                                    // evidente. La ripianificazione poi decide davvero.
+                                    if (d_in <= 8. * bead || d_in - 2. * d_wall <= 5. * bead)
+                                        continue;
+                                    cand.emplace_back(stops[k].first);
+                                    detour += 2. * d_wall;
+                                }
+                                // Il conto vero non e' una stima: si RIPIANIFICA il tour senza quelle
+                                // fermate e si confrontano i due costi. Con la sola stima (salti del
+                                // tour a distanza minima fra insiemi di punti) si spostavano fermate
+                                // da 8-22 mm dove il router, ripianificando, trovava un giro peggiore:
+                                // 1.18 m di travel in piu' su lightning ml=3.
+                                if (! cand.empty()) {
+                                    const double c0 = s_single_path_planned_tour.cost;
+                                    // Ginger (2026-09-18): il piano libero si SALVA prima di provare la
+                                    // variante, come fa gia' il ramo rib con free_plan. La modalita' piano
+                                    // di extrude_infill_routed scrive esattamente due cose (*plan_start e
+                                    // s_single_path_planned_tour) ed e' funzione pura dei suoi argomenti,
+                                    // quindi rimetterlo a posto e' una copia: rilanciarlo, come si faceva
+                                    // qui sotto, significa ripagare un piano intero (K build_tour piu' la
+                                    // ricostruzione di unita' e campioni dell'isola) per riottenere un
+                                    // valore che avevamo gia'. plan_seam non serve salvarlo: la variante
+                                    // scrive in plan_seam2.
+                                    const SinglePathPlannedTour plan0 = s_single_path_planned_tour;
+                                    ExtrusionEntitiesPtr ex2;
+                                    for (ExtrusionEntity *ie : ex)
+                                        if (std::find(cand.begin(), cand.end(), ie) == cand.end())
+                                            ex2.emplace_back(ie);
+                                    Point plan_seam2;
+                                    const bool ok2 = ! ex2.empty() &&
+                                        ! this->extrude_infill_routed(ex2, "infill", &h, &plan_seam2, nullptr, next_island_target).empty();
+                                    const double c1 = ok2 ? s_single_path_planned_tour.cost : c0;
+                                    if (ok2 && c0 - c1 > detour + 5. * bead) {
+                                        s_sp_infill_walked = cand;
+                                        plan_seam = plan_seam2;
+                                        if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                                            std::fprintf(stderr, "[SPBRIDGE] z=%.1f %zu fermate al muro: piano %.0f -> %.0f mm, deviazione %.0f mm\n",
+                                                         this->m_layer ? this->m_layer->print_z : -1., cand.size(),
+                                                         c0 * SCALING_FACTOR, c1 * SCALING_FACTOR, detour * SCALING_FACTOR);
+                                    } else {
+                                        // niente da guadagnare: si rimette il piano originale
+                                        s_single_path_planned_tour = plan0;
+                                        if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                                            std::fprintf(stderr, "[SPBRIDGE] z=%.1f %zu fermate scartate: piano %.0f -> %.0f mm, deviazione %.0f mm, NON conviene\n",
+                                                         this->m_layer ? this->m_layer->print_z : -1., cand.size(),
+                                                         c0 * SCALING_FACTOR, c1 * SCALING_FACTOR, detour * SCALING_FACTOR);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Ginger wall ribs: hide the SEAM inside a rib ("punto strategico").
                     // The merged loop is entered and left mid-link, where the start/stop scar is
                     // swallowed between the rib's two touching beads instead of sitting on a
                     // visible wall - and since rib columns are vertical, the seam column hides
@@ -5441,7 +6240,33 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                     // when no infill follows. Picking merely the rib nearest the head paid the
                     // head->infill diagonal twice on the real part (+37% total travel: approach a
                     // near rib, then cross the whole island to a far infill entry).
-                    if (rib_it != rib_anchors_of.end()) {
+                    // Ginger: candidati entry dell'infill del LAYER SUCCESSIVO (i fill sono
+                    // gia' tutti calcolati): l'exit di questo layer deve cadere li' vicino,
+                    // cosi' fine-infill(N) == seam-wall(N+1) == start-infill(N+1).
+                    // Ginger (2026-08-29, code review): raccolti PIGRAMENTE. Il ramo dei rib qui
+                    // sotto non li legge, e collect_points materializza ogni punto di ogni fill
+                    // del layer sopra prima del campionamento: calcolarli sempre significava
+                    // buttarli via per intero su ogni isola con i wall ribs attivi.
+                    Points next_layer_pts;
+                    bool   next_layer_pts_built = false;
+                    auto   next_layer_entries = [&]() -> const Points & {
+                        if (! next_layer_pts_built) {
+                            next_layer_pts_built = true;
+                            if (is_last && hook_infill && m_layer != nullptr && m_layer->upper_layer != nullptr)
+                                for (const LayerRegion *lr : m_layer->upper_layer->regions()) {
+                                    Points pts;
+                                    for (const ExtrusionEntity *ee2 : lr->fills.entities)
+                                        ee2->collect_points(pts);
+                                    const size_t stride = pts.empty() ? 1 : std::max<size_t>(1, pts.size() / 64);
+                                    for (size_t k = 0; k < pts.size(); k += stride)
+                                        next_layer_pts.emplace_back(pts[k]);
+                                }
+                        }
+                        return next_layer_pts;
+                    };
+                    // Ginger (2026-09-26): la preferenza per il rib e' un'opzione (wall_rib_seam);
+                    // spenta, la seam del loop fuso segue le regole normali come ogni altro loop.
+                    if (m_config.wall_rib_seam && rib_it != rib_anchors_of.end()) {
                         const Points &anchors = *rib_it->second;
                         const Point   cur     = this->last_pos();
                         const bool    chain   = is_last && hook_infill;
@@ -5458,17 +6283,116 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                                 seam = a;
                             }
                         }
+                        // Ginger ("la priorita' e' travel zero; il seam dell'infill si
+                        // puo' spostare per avvicinarlo al rib"). L'anello di sparse e' chiuso: entra ed
+                        // esce alla seam del muro, quindi il layer FINISCE dove e' cominciato. Il costo di
+                        // una seam candidata e' quindi: arrivo (|c - cur|) + aggancio infill + PARTENZA
+                        // verso l'ancoraggio di rib piu' vicino del layer sopra (dove il layer dopo vorra'
+                        // la sua seam). Candidati: gli ancoraggi dei rib di questo layer, quelli del layer
+                        // sopra (seam fuori dal rib qui, dentro il rib domani, travel zero al cambio), e
+                        // l'entry dell'infill piu' vicino alla testa. Prima la seam era vincolata ai soli
+                        // rib di questo layer: quando la colonna cambiava, 300+ mm al cambio layer
+                        // (G-code 12h35m: 38 cambi, 5.9 m).
+                        Points next_anchors;
+                        if (is_last && m_layer != nullptr && m_layer->upper_layer != nullptr)
+                            for (const WallRibMerge &nm : m_layer->upper_layer->wall_ribs)
+                                next_anchors.insert(next_anchors.end(), nm.anchors.begin(), nm.anchors.end());
+                        auto seam_cost = [&](const Point &c) -> double {
+                            double cost = (c - cur).cast<double>().norm();
+                            double hook;
+                            if (chain && infill_connection_min_cost(region.infills, c, next_island_target, hook))
+                                cost += hook;
+                            else if (is_last && next_island_target != nullptr)
+                                cost += (*next_island_target - c).cast<double>().norm();
+                            // GINGER_SP_SEAM_LOOKAHEAD=<peso> del termine di partenza verso il layer sopra.
+                            // Misurato (plate 3): peso 1 (arrivo+partenza) cambio layer 14.9 m,
+                            // peso 0.01 (prima l'arrivo, il layer sopra come spareggio) 8.5 m, 212 cambi
+                            // su 301 sotto 10 mm; travel nello sparse identico. Default 0.01.
+                            static const double look_w = SinglePathEnv::get().seam_lookahead;
+                            if (! next_anchors.empty() && next_island_target == nullptr)
+                                cost += look_w * dist_to_nearest(c, next_anchors);
+                            return cost;
+                        };
+                        best = std::numeric_limits<double>::max();
+                        const char *seam_kind = "rib"; bool seam_in_rib = true;
+                        // Ginger (2026-09-07): fra le ancore rib decide il TOUR dell'infill (arrivo +
+                        // salti + massimo), non arrivo + hook: al layer 3 l'ancora "hook" dava un tour
+                        // con un salto da 192 mm.
+                        bool rib_planned = false;
+                        if (is_last && hook_infill && ! anchors.empty()) {
+                            static const bool tour_seam2 = SinglePathEnv::get().tour_seam;
+                            if (tour_seam2) {
+                                ExtrusionEntitiesPtr ex;
+                                for (ExtrusionEntity *ie : region.infills)
+                                    if (ie->role() != erIroning)
+                                        ex.emplace_back(ie);
+                                Point rib_start;
+                                const SinglePathPlannedTour free_plan = s_single_path_planned_tour; // valido se `planned`
+                                if (! ex.empty() && ! this->extrude_infill_routed(ex, "infill", &cur, &rib_start, &anchors, next_island_target).empty()) {
+                                    // Regola di prima, sulla scala del tour: il rib solo se non costa
+                                    // travel rispetto all'inizio libero (misurato: rib imposto = seam
+                                    // su ancore di fondazione a 355 mm, cambio layer 1.5 -> 7.8 m).
+                                    if (planned && free_plan.cost + scale_(0.5) < s_single_path_planned_tour.cost) {
+                                        s_single_path_planned_tour = free_plan;
+                                    } else {
+                                        rib_planned = true;
+                                        seam        = rib_start;
+                                        best        = seam_cost(rib_start);
+                                        planned     = false;
+                                    }
+                                }
+                            }
+                        }
+                        if (! rib_planned && planned) {
+                            seam = plan_seam; best = seam_cost(plan_seam); seam_kind = "entry infill (piano tour)"; seam_in_rib = false;
+                        } else if (! rib_planned)
+                            for (const Point &a : anchors)
+                                if (const double c = seam_cost(a); c < best) { best = c; seam = a; }
+                        if (is_last && hook_infill && ! rib_planned && ! planned) {
+                            // Con un piano del tour le ancore del layer sopra non concorrono: il loro
+                            // costo (arrivo + hook) ignora il tour e al layer 3 vinceva un'ancora da cui
+                            // il tour costava 192 mm di salto massimo.
+                            if (! planned)
+                                for (const Point &a : next_anchors)
+                                    if (const double c = seam_cost(a); c + scale_(0.5) < best) { best = c; seam = a; seam_kind = "rib del layer sopra"; seam_in_rib = false; }
+                            Point free_seam;
+                            if (planned) {
+                                if (const double c = seam_cost(plan_seam); c + scale_(0.5) < best) { best = c; seam = plan_seam; seam_kind = "entry infill (piano tour)"; seam_in_rib = false; }
+                            } else if (infill_connection_anchor(region.infills, cur, next_island_target, free_seam,
+                                                         next_layer_entries().empty() ? nullptr : &next_layer_pts))
+                                if (const double c = seam_cost(free_seam); c + scale_(0.5) < best) { best = c; seam = free_seam; seam_kind = "entry infill"; seam_in_rib = false; }
+                        }
+                        if (! seam_in_rib)
+                            hook_pin = true;
+                        if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr && ! seam_in_rib)
+                            std::fprintf(stderr, "[SPHOOK] seam %s z=%.1f a %.1fmm dalla testa\n", seam_kind,
+                                         this->m_layer ? this->m_layer->print_z : -1., (seam - cur).cast<double>().norm() * SCALING_FACTOR);
                         seam_ptr = &seam;
-                    } else
+                    } else {
                     // The infill anchor is computed HERE (right before the last wall), so it uses the
                     // real toolhead position AFTER the preceding walls, not a stale pre-walls position;
                     // it picks the infill entry nearest that position (and, with a look-ahead target,
                     // orients the infill exit toward the next island). The last wall is a closed loop
                     // entered and left at its seam, so pinning the seam there makes the wall end exactly
                     // where the infill begins (zero wall->infill travel).
-                    if (is_last && hook_infill &&
-                        infill_connection_anchor(region.infills, this->last_pos(), next_island_target, seam)) {
+                    if (planned) {
+                        // Ginger (2026-09-07): seam del muro sull'inizio del miglior tour dell'infill
+                        // (vedi extrude_infill_routed, plan_start).
+                        seam     = plan_seam;
                         seam_ptr = &seam;
+                        hook_pin = true;
+                    } else
+                    if (is_last && hook_infill &&
+                        infill_connection_anchor(region.infills, this->last_pos(), next_island_target, seam,
+                                                 next_layer_entries().empty() ? nullptr : &next_layer_pts)) {
+                        if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                            std::fprintf(stderr, "[SPHOOK] pin z=%.1f from=(%.1f,%.1f) seam=(%.1f,%.1f) look=%d\n",
+                                         this->m_layer ? this->m_layer->print_z : -1.,
+                                         this->last_pos().x() * SCALING_FACTOR, this->last_pos().y() * SCALING_FACTOR,
+                                         seam.x() * SCALING_FACTOR, seam.y() * SCALING_FACTOR,
+                                         int(next_island_target != nullptr));
+                        seam_ptr = &seam;
+                        hook_pin = true;
                     } else {
                         // Closest-point chain: start this loop at the point closest to where the previous
                         // loop/island ended. last_pos() is re-read each iteration and split_at() projects
@@ -5478,14 +6402,179 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                         seam     = this->last_pos();
                         seam_ptr = &seam;
                     }
+                    }
+                } else if (m_config.wall_rib_seam) {
+                    // Ginger (2026-09-26): la seam nel rib SENZA Minimum travels. Con Minimum travels
+                    // l'ancora di rib compete con i candidati di travel nel ramo sopra; qui non c'e'
+                    // nessun percorso da pianificare, quindi si prende semplicemente l'ancora piu'
+                    // vicina alla testa. Nasconde la cicatrice fra i due cordoni del rib, che e' una
+                    // delle due cose per cui i rib esistono - l'altra e' togliere il travel fra il muro
+                    // esterno e i muri dei fori. hook_pin resta false: non c'e' nessuna giunzione da
+                    // proteggere, quindi lo scarf non va soppresso.
+                    if (const auto rib_it = rib_anchors_of.find(ee); rib_it != rib_anchors_of.end() && ! rib_it->second->empty()) {
+                        const Point cur  = this->last_pos();
+                        double      best = std::numeric_limits<double>::max();
+                        for (const Point &a : *rib_it->second)
+                            if (const double d = (a - cur).cast<double>().norm(); d < best) { best = d; seam = a; }
+                        seam_ptr = &seam;
+                    }
                 }
-                gcode += this->extrude_entity(*ee, "perimeter", -1., region.perimeters, seam_ptr);
+                // Ginger surface_start_at_wall: a round spiral surface is turned onto the wall end in
+                // extrude_infill; one that cannot be turned pulls the seam of the last wall onto its entry
+                // instead of starting up to a diameter away. A seam planned by the infill router
+                // (hook_pin) already knows where the infill starts.
+                if (is_last && ! is_infill_first && ! hook_pin && m_config.surface_start_at_wall &&
+                    spiral_surface_entry(region.infills, region.perimeters, m_config, this->last_pos(), seam))
+                    seam_ptr = &seam;
+                s_single_path_hook_loop = hook_pin;
+                // Ginger (figure plate 3, layer 127/183: "aprire il wall se il wall
+                // da stampare in cordone singolo ... e' vicino"): uno sperone di wall a cordone singolo
+                // attaccato al loop (pezzo aperto con un capo a distanza ~0 dal loop) veniva stampato
+                // DOPO il walk, con 94 e 257 mm di travel per raggiungerlo. Ora il walk si sospende al
+                // vertice d'attacco: si va alla punta dello sperone (7-11 mm), lo si stampa verso il loop
+                // e si riprende il loop dallo stesso vertice. Stessa logica della sospensione infill.
+                bool wall_suspended = false;
+                bool has_claimed = false;
+                for (size_t j = i + 1; j < emit_order.size(); ++ j) if (claimed_by[j] == int(i)) has_claimed = true;
+                if (const auto *wl = dynamic_cast<const ExtrusionLoop *>(ee); single_path && wl != nullptr && (! open_pieces.empty() || has_claimed || ! s_sp_infill_walked.empty()) && ! wl->paths.empty()) {
+                    ExtrusionLoop lp = *wl;
+                    lp.split_at(seam_ptr != nullptr ? *seam_ptr : this->last_pos(), false);
+                    struct V { size_t pi, k; };
+                    std::vector<V> verts;
+                    for (size_t pi = 0; pi < lp.paths.size(); ++ pi)
+                        for (size_t k = (pi == 0 ? 0 : 1); k < lp.paths[pi].polyline.points.size(); ++ k)
+                            verts.push_back({ pi, k });
+                    auto vpt = [&](size_t vi) -> const Point & { return lp.paths[verts[vi].pi].polyline.points[verts[vi].k]; };
+                    const double reach = 4. * scale_(double(wl->paths.front().width));
+                    struct C { size_t vi, piece; bool attached_first; const ExtrusionEntity *loop_ee; };
+                    std::vector<C> contacts;
+                    if (verts.size() >= 3)
+                        for (size_t j = i + 1; j < emit_order.size(); ++ j)
+                            if (claimed_by[j] == int(i)) {
+                                Points pj;
+                                emit_order[j]->collect_points(pj);
+                                double bd = std::numeric_limits<double>::max(); size_t bv = 0;
+                                for (size_t vi = 0; vi < verts.size(); ++ vi)
+                                    for (const Point &b : pj) {
+                                        const double d = (b - vpt(vi)).cast<double>().norm();
+                                        if (d < bd) { bd = d; bv = vi; }
+                                    }
+                                contacts.push_back({ bv, size_t(-1), false, emit_order[j] });
+                            }
+                    // riempimento portato dentro il walk: contatto al vertice piu' vicino
+                    if (verts.size() >= 3)
+                        for (const ExtrusionEntity *ie : s_sp_infill_walked) {
+                            Points pj;
+                            ie->collect_points(pj);
+                            const size_t istride = pj.empty() ? 1 : std::max<size_t>(1, pj.size() / 256);
+                            double bd = std::numeric_limits<double>::max(); size_t bv = 0;
+                            for (size_t vi = 0; vi < verts.size(); ++ vi)
+                                for (size_t k = 0; k < pj.size(); k += istride) {
+                                    const double d = (pj[k] - vpt(vi)).cast<double>().norm();
+                                    if (d < bd) { bd = d; bv = vi; }
+                                }
+                            contacts.push_back({ bv, size_t(-3), false, ie });
+                        }
+                    if (verts.size() >= 3)
+                        for (size_t j = 0; j < open_pieces.size(); ++ j) {
+                            const Point a = open_pieces[j]->first_point(), b = open_pieces[j]->last_point();
+                            double bd = reach; size_t bv = std::numeric_limits<size_t>::max(); bool af = true;
+                            for (size_t vi = 0; vi < verts.size(); ++ vi) {
+                                const double da = (a - vpt(vi)).cast<double>().norm(), db = (b - vpt(vi)).cast<double>().norm();
+                                if (da < bd) { bd = da; bv = vi; af = true; }
+                                if (db < bd) { bd = db; bv = vi; af = false; }
+                            }
+                            if (bv != std::numeric_limits<size_t>::max())
+                                contacts.push_back({ bv, j, af, nullptr });
+                        }
+                    if (! contacts.empty()) {
+                        std::sort(contacts.begin(), contacts.end(), [](const C &l, const C &r) { return l.vi < r.vi; });
+                        const double seam_gap = scale_(m_config.seam_gap.get_abs_value(EXTRUDER_CONFIG(nozzle_diameter)));
+                        auto emit_range = [&](size_t v_from, size_t v_to, bool last) {
+                            if (v_to <= v_from)
+                                return;
+                            ExtrusionMultiPath mp;
+                            for (size_t pi = verts[v_from].pi; pi <= verts[v_to].pi; ++ pi) {
+                                const Points &pts = lp.paths[pi].polyline.points;
+                                const size_t k0 = pi == verts[v_from].pi ? verts[v_from].k : 0;
+                                const size_t k1 = pi == verts[v_to].pi ? verts[v_to].k : pts.size() - 1;
+                                if (k1 <= k0)
+                                    continue;
+                                // Ginger (2026-10-01): sub_path porta con se' le larghezze per segmento.
+                                mp.paths.emplace_back(lp.paths[pi].sub_path(k0, k1));
+                            }
+                            if (last && m_enable_loop_clipping && seam_gap > 0. && ! mp.paths.empty()) {
+                                ExtrusionPath &tail = mp.paths.back();
+                                if (tail.polyline.length() > 2. * seam_gap)
+                                    tail.clip_end(seam_gap);
+                                else
+                                    mp.paths.pop_back();
+                            }
+                            if (! mp.paths.empty())
+                                gcode += this->extrude_multi_path(mp, "perimeter", -1.);
+                        };
+                        std::vector<size_t> consumed;
+                        size_t v_start = 0;
+                        for (const C &c : contacts) {
+                            emit_range(v_start, c.vi, false);
+                            v_start = c.vi;
+                            if (c.piece == size_t(-3)) {
+                                // Riempimento: entrato e lasciato dal punto piu' vicino alla testa,
+                                // che qui e' il vertice del muro. Il router poi lo salta.
+                                if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                                    std::fprintf(stderr, "[SPBRIDGE] z=%.1f walk sospeso al vertice %zu/%zu per il riempimento (%.1f mm)\n",
+                                                 this->m_layer ? this->m_layer->print_z : -1., c.vi, verts.size(),
+                                                 c.loop_ee->length() * SCALING_FACTOR);
+                                gcode += this->extrude_entity(*c.loop_ee, "infill");
+                                s_sp_infill_done.push_back(c.loop_ee);
+                                continue;
+                            }
+                            if (c.loop_ee != nullptr) {
+                                // Anello vicino: entrato e lasciato sul punto piu' vicino al vertice di contatto.
+                                const Point at = vpt(c.vi);
+                                if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                                    std::fprintf(stderr, "[SPWALL] z=%.1f walk sospeso al vertice %zu/%zu per un anello di %.1f mm\n",
+                                                 this->m_layer ? this->m_layer->print_z : -1., c.vi, verts.size(), c.loop_ee->length() * SCALING_FACTOR);
+                                gcode += this->extrude_entity(*c.loop_ee, "perimeter", -1., region.perimeters, &at);
+                                continue;
+                            }
+                            std::unique_ptr<ExtrusionEntity> pc(open_pieces[c.piece]->clone());
+                            if (c.attached_first && pc->can_reverse())
+                                pc->reverse(); // dalla punta verso il loop: la fine dello sperone e' sul vertice
+                            if (::getenv("GINGER_SINGLE_PATH_DEBUG") != nullptr)
+                                std::fprintf(stderr, "[SPWALL] z=%.1f walk sospeso al vertice %zu/%zu per uno sperone di %.1f mm\n",
+                                             this->m_layer ? this->m_layer->print_z : -1., c.vi, verts.size(), pc->length() * SCALING_FACTOR);
+                            gcode += this->extrude_entity(*pc, "perimeter", -1., region.perimeters, nullptr);
+                            consumed.push_back(c.piece);
+                        }
+                        emit_range(v_start, verts.size() - 1, true);
+                        std::sort(consumed.begin(), consumed.end(), std::greater<size_t>());
+                        for (size_t j : consumed)
+                            open_pieces.erase(open_pieces.begin() + j);
+                        wall_suspended = true;
+                    }
+                }
+                if (! wall_suspended)
+                    gcode += this->extrude_entity(*ee, "perimeter", -1., region.perimeters, seam_ptr);
+                s_single_path_hook_loop = false;
+            }
+            // Pezzi aperti (cordone singolo) dopo il walk, dal piu' vicino alla testa.
+            while (! open_pieces.empty()) {
+                const Point cur = this->last_pos();
+                size_t best = 0; double bd = std::numeric_limits<double>::max();
+                for (size_t k = 0; k < open_pieces.size(); ++ k) {
+                    const double d = std::min((open_pieces[k]->first_point() - cur).cast<double>().norm(),
+                                              (open_pieces[k]->last_point()  - cur).cast<double>().norm());
+                    if (d < bd) { bd = d; best = k; }
+                }
+                gcode += this->extrude_entity(*open_pieces[best], "perimeter", -1., region.perimeters, nullptr);
+                open_pieces.erase(open_pieces.begin() + best);
             }
         }
     return gcode;
 }
 
-// Ginger single-path infill router (single_path_mode): print the island's infill as ONE spatial
+// Ginger single-path infill router (route_infill): print the island's infill as ONE spatial
 // chain instead of feature-grouped blocks. Units = the individual continuous paths/loops (sortable
 // collections are flattened, no_sort collections stay atomic), routed greedy nearest-entry, plus
 // LOOP SUSPENSION: while a closed loop (connected sparse) is being laid down and it passes within
@@ -5494,31 +6583,95 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
 // head returns to the interruption point and the loop is completed. Without this, the big ring
 // loop is finished first and the head then travels back across the island to the pocket it passed
 // right next to (measured on the real part: 263mm + 49mm at Z=652 for a pocket the loop touches).
-std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions, const char *extrusion_name)
+std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions, const char *extrusion_name, const Point *plan_head, Point *plan_start, const Points *plan_candidates, const Point *plan_next)
 {
+    GCodeSPProfile::Scope sp_prof_scope(plan_start != nullptr ? GCodeSPProfile::phSeamPlan : GCodeSPProfile::phInfillRouted);
     std::string gcode;
     struct Unit {
         const ExtrusionEntity *ee;
         const ExtrusionLoop   *loop;   // != nullptr for closed loops (free entry anywhere)
         bool                   atomic; // no_sort collection: stored order, entered at first_point
         bool                   done;
+        // surface_start_at_wall surface (is_surface_from_wall): entered only at first_point, never
+        // reversed; its last point is the centre of the island
+        bool                   fixed = false;
     };
     std::vector<Unit> units;
+    // Costo "proprio" di ogni corta = deviazione e ritorno dal vertice piu' vicino del maggiore
+    // sospendibile piu' vicino (2 d). E' il metro di paragone della catena adattiva.
+    std::vector<double> own_cost;
+    std::vector<bool>   is_major; // riempito dopo la costruzione delle unita'
     std::function<void(const ExtrusionEntity *)> flatten = [&](const ExtrusionEntity *e) {
+        // gia' stampata dalla camminata del muro come contatto (s_sp_infill_done): il router non
+        // la vede. Il piano invece le vede tutte, e' lui che decide quali spostare.
+        if (plan_start == nullptr && ! s_sp_infill_done.empty() &&
+            std::find(s_sp_infill_done.begin(), s_sp_infill_done.end(), e) != s_sp_infill_done.end())
+            return;
         if (const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e)) {
             if (c->entities.empty())
                 return;
-            if (c->no_sort)
+            if (c->no_sort && sp_entity_has_ends(c)) {
+                units.push_back({ e, nullptr, true, false, is_surface_from_wall(*c, m_config, false) });
+                return;
+            }
+            // Ginger (2026-09-08, knee z=163.8): una collezione ORDINABILE i cui path si concatenano
+            // capo a capo (variable_width spezza un cordone Arachne in decine di ExtrusionPath da
+            // 1-2 mm) e' UN cordone: entrata da un capo o dall'altro, non 434 fermate del tour
+            // (18 s di piano della seam su un layer). Resta atomica, come una collezione no_sort.
+            bool chained = c->entities.size() >= 2;
+            for (size_t k = 0; chained && k < c->entities.size(); ++ k) {
+                const auto *pth = dynamic_cast<const ExtrusionPath *>(c->entities[k]);
+                if (pth == nullptr || (k > 0 && (c->entities[k]->first_point() - c->entities[k - 1]->last_point()).cast<double>().norm() > scale_(0.2)))
+                    chained = false;
+            }
+            if (chained) {
                 units.push_back({ e, nullptr, true, false });
-            else
-                for (const ExtrusionEntity *ch : c->entities)
-                    flatten(ch);
+                return;
+            }
+            for (const ExtrusionEntity *ch : c->entities)
+                flatten(ch);
             return;
         }
         units.push_back({ e, dynamic_cast<const ExtrusionLoop *>(e), false, false });
     };
     for (const ExtrusionEntity *ee : extrusions)
         flatten(ee);
+
+    // Ginger (2026-09-07): un'unita' LUNGA (anello chiuso o path aperto, > 40 touch) non entra nei
+    // cluster ne' nei contatti: stampata intera dentro una sospensione perderebbe le proprie
+    // sospensioni. Prima valeva solo per gli anelli; la spazzata monotonica del bottom (un path
+    // aperto da metri) veniva risucchiata intera nel cluster della prima toppa.
+    // Per i PATH APERTI conta l'ESTENSIONE (distanza fra i due capi = costo del ritorno al vertice di
+    // sospensione dopo l'assorbimento), non la lunghezza: una toppa di top da 400 mm con i capi a
+    // 30 mm e' assorbibile (ritorno corto), una banda diagonale del bottom da 400 mm con i capi a
+    // 80 mm no (misurato: la lunghezza > 40 touch escludeva i top lunghi dai contatti, +4.7 m).
+    // Sopra 400 touch (~3 m) e' comunque maggiore: stampata intera dentro una sospensione perderebbe
+    // le proprie dita.
+    static const double ext_w_g   = SinglePathEnv::get().extent_w;
+    static const double reach_w_g = SinglePathEnv::get().touch_w;
+    auto long_unit = [](const Unit &u, double touch) -> bool {
+        if (u.loop != nullptr)
+            return u.loop->paths.size() == 1 && u.loop->length() > 40. * touch;
+        const auto *path = dynamic_cast<const ExtrusionPath *>(u.ee);
+        if (path == nullptr && ! u.atomic)
+            return false;
+        // Path aperto o collezione atomica (top monotonico): estensione fra i capi o lunghezza.
+        const double extent = (u.ee->last_point() - u.ee->first_point()).cast<double>().norm();
+        double len = 0.;
+        if (u.atomic) {
+            std::function<double(const ExtrusionEntity *)> ee_len = [&](const ExtrusionEntity *e) -> double {
+                if (const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e)) { // length() lancia sulle collezioni
+                    double l = 0.;
+                    for (const ExtrusionEntity *ch : c->entities) l += ee_len(ch);
+                    return l;
+                }
+                return e->length();
+            };
+            len = ee_len(u.ee);
+        } else
+            len = u.ee->length();
+        return extent > ext_w_g * touch / 4. || len > 400. * touch;
+    };
 
     // Entry cost of a unit from `from`: loops may be entered anywhere (free seam), open paths at
     // either end, atomic collections only at their stored front.
@@ -5530,7 +6683,12 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                     best = std::min(best, (pt - from).cast<double>().norm());
             return best;
         }
-        if (u.atomic)
+        // Ginger (figure plate 3, layer 172): una collezione monotonica (top)
+        // si puo' entrare anche dalla FINE, stampandone una copia rovesciata (ordine specchiato:
+        // ancora monotonico, ogni linea al contrario). Con il solo primo punto, i top con l'inizio
+        // dal lato lontano dalla parete non avevano contatto con l'anello e finivano in catena
+        // top -> top a fine layer (239 + 85 + 89 mm su un layer).
+        if (u.fixed)
             return (u.ee->first_point() - from).cast<double>().norm();
         return std::min((u.ee->first_point() - from).cast<double>().norm(),
                         (u.ee->last_point()  - from).cast<double>().norm());
@@ -5539,11 +6697,48 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
     // Emit one unit from the current position; open paths pick the nearer end (reversed owned copy,
     // the shared print data is never mutated), loops split at the current position inside
     // extrude_loop, atomic collections print in stored order.
-    auto emit_unit = [this, &gcode, extrusion_name](Unit &u) {
+    std::function<void(Unit &)>            emit_unit;
+    std::function<void(double, int, const Point *)> route_cluster;
+    std::function<void(Unit &, bool, int)> emit_suspended;
+    // Ginger (2026-09-07): sospensione ANNIDATA. Un contatto (o un membro del cluster) non si stampa
+    // piu' intero: si stampa con le proprie sospensioni, fino a profondita' kMaxDepth (poi intero).
+    // E' la visita in profondita' del grafo di adiacenza: si stampa cio' che si sfiora e si torna.
+    // Senza annidamento un top lungo assorbito da un anello perdeva le sue toppe, e le bande del
+    // bottom del layer 2 assorbite da una vicina lasciavano le proprie dita per la fine del layer.
+    static const int kMaxDepth = SinglePathEnv::get().depth;
+    auto nearer_from_end = [this](const Unit &u) -> bool {
+        if (u.loop != nullptr || u.fixed) return false;
+        const Point c = this->last_pos();
+        return (u.ee->last_point() - c).cast<double>().squaredNorm() < (u.ee->first_point() - c).cast<double>().squaredNorm();
+    };
+    emit_unit = [this, &gcode, extrusion_name, &units](Unit &u) {
         u.done = true;
         if (u.atomic) {
             const auto *eec = static_cast<const ExtrusionEntityCollection *>(u.ee);
-            for (const ExtrusionEntity *ee : eec->chained_path_from(this->last_pos()).entities)
+            const Point cur = this->last_pos();
+            double width = 0.;
+            for (const ExtrusionEntity *ee : eec->entities)
+                if (const auto *pp = dynamic_cast<const ExtrusionPath *>(ee)) { width = double(pp->width); break; }
+            static const bool udbg = SinglePathEnv::get().route_dbg;
+            if (udbg) {
+                size_t left = 0;
+                for (const Unit &v : units) if (! v.done) ++ left;
+                const BoundingBox bb = eec->polygons_covered_by_width().empty() ? BoundingBox() : get_extents(eec->polygons_covered_by_width());
+                std::fprintf(stderr, "[ROUTE] z=%.1f atomica: %zu entita', w=%.2f, bbox (%.0f,%.0f)-(%.0f,%.0f), capi (%.0f,%.0f)/(%.0f,%.0f), testa (%.0f,%.0f), restano %zu\n",
+                             this->m_layer != nullptr ? this->m_layer->print_z : 0., eec->entities.size(), width,
+                             bb.min.x() * SCALING_FACTOR, bb.min.y() * SCALING_FACTOR, bb.max.x() * SCALING_FACTOR, bb.max.y() * SCALING_FACTOR,
+                             u.ee->first_point().x() * SCALING_FACTOR, u.ee->first_point().y() * SCALING_FACTOR,
+                             u.ee->last_point().x() * SCALING_FACTOR, u.ee->last_point().y() * SCALING_FACTOR,
+                             cur.x() * SCALING_FACTOR, cur.y() * SCALING_FACTOR, left);
+            }
+            const bool from_end = ! u.fixed && (u.ee->last_point() - cur).cast<double>().squaredNorm() <
+                                               (u.ee->first_point() - cur).cast<double>().squaredNorm();
+            ExtrusionEntityCollection seq = from_end ? ExtrusionEntityCollection(*eec) : eec->chained_path_from(cur);
+            if (&seq != eec && from_end)
+                seq.reverse();
+            // (La sospensione fra le linee di una collezione atomica e' stata provata e tolta: sul knee
+            // ogni solido interno tirava dentro i vicini dopo OGNI linea, solido -> solido 5.9 -> 47 m.)
+            for (const ExtrusionEntity *ee : seq.entities)
                 gcode += this->extrude_entity(*ee, extrusion_name);
             return;
         }
@@ -5560,51 +6755,740 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
 
     // Print every unit reachable from the current position through a chain of touches (each hop
     // <= touch). Loops inside a cluster print whole - no nested suspension, bounded complexity.
-    auto route_cluster = [&units, &entry_cost, &emit_unit, this](double touch) {
+    // Ginger (2026-09-08): catena ADATTIVA. Dopo un contatto la testa e' a `cur`, il vertice di
+    // ripresa e' `anchor`. La prossima unita' v si incatena se stamparla da qui e tornare costa
+    // meno che tornare ora e deviare di nuovo per lei: d(cur, v.in) + d(v.out, anchor) <=
+    // d(cur, anchor) + 2 d(v.in, anchor). Il touch (4 w) resta come corsia veloce.
+    route_cluster = [&units, &entry_cost, &emit_suspended, &long_unit, &nearer_from_end, &own_cost, &is_major, this](double touch, int depth, const Point *anchor) {
         for (;;) {
             const Point cur  = this->last_pos();
             Unit       *best = nullptr;
-            double      bd   = touch;
+            double      bd   = std::numeric_limits<double>::max();
             for (Unit &u : units)
                 if (! u.done) {
+                    // Ginger (figure plate 3, layer 172): un anello chiuso
+                    // LUNGO adiacente al punto di sospensione entrava nel cluster e veniva stampato
+                    // intero (2308 mm) senza le sue sospensioni: i top lungo il suo percorso
+                    // restavano per la fine del layer, in catena (239 + 85 + 89 mm di travel).
+                    // Gli anelli lunghi tornano al giro principale, che li sospende a sua volta.
+                    // Soglia 40 touch (~300 mm): a 10 touch (76 mm) un anellino da 83 mm accanto a un
+                    // top restava fuori da cluster e contatti e finiva per ultimo con 286 mm di travel
+                    // (12h26m, layer 60).
+                    if (depth >= kMaxDepth && long_unit(u, touch))
+                        continue;
                     const double d = entry_cost(u, cur);
-                    if (d <= bd) { bd = d; best = &u; }
+                    // Catena adattiva: v si incatena se il costo marginale di prenderla ORA
+                    // (andata da qui + ritorno al vertice - il ritorno che avrei fatto comunque) non
+                    // supera il suo costo proprio (deviazione e ritorno dal SUO maggiore piu' vicino).
+                    // Prima versione (confronto col ritorno a questo vertice) incatenava tutto:
+                    // 35 -> 180 m sul piatto 3.
+                    bool ok = d <= touch;
+                    const size_t ui = size_t(&u - units.data());
+                    if (! ok && anchor != nullptr && ! is_major[ui] && ui < own_cost.size() && own_cost[ui] < std::numeric_limits<double>::max()) {
+                        Point vout;
+                        if (u.loop != nullptr) {
+                            double best = std::numeric_limits<double>::max();
+                            for (const ExtrusionPath &pp : u.loop->paths) for (const Point &pt : pp.polyline.points) { const double dd = (pt - cur).cast<double>().norm(); if (dd < best) { best = dd; vout = pt; } }
+                        } else {
+                            const bool from_last = ! u.fixed && (u.ee->last_point() - cur).cast<double>().squaredNorm() < (u.ee->first_point() - cur).cast<double>().squaredNorm();
+                            vout = from_last ? u.ee->first_point() : u.ee->last_point();
+                        }
+                        const double da = (cur - *anchor).cast<double>().norm();
+                        ok = d + (vout - *anchor).cast<double>().norm() - da <= own_cost[ui];
+                    }
+                    if (ok && d <= bd) { bd = d; best = &u; }
                 }
             if (best == nullptr)
                 return;
-            emit_unit(*best);
+            emit_suspended(*best, nearer_from_end(*best), depth);
         }
     };
 
-    for (;;) {
-        const Point cur  = this->last_pos();
-        Unit       *best = nullptr;
-        double      bd   = std::numeric_limits<double>::max();
-        for (Unit &u : units)
-            if (! u.done) {
-                const double d = entry_cost(u, cur);
-                if (d < bd) { bd = d; best = &u; }
-            }
-        if (best == nullptr)
-            break;
-        if (best->loop == nullptr || best->loop->paths.size() != 1) {
-            emit_unit(*best);
-            continue;
+    // Ginger (figure plate 3, layer 1-2: "un travel di 317 mm ai primi layer e'
+    // la prima causa di layer shift"): l'ordine delle unita' non e' piu' il greedy "entrata piu'
+    // vicina" ma un TOUR (greedy di partenza + or-opt / 2-opt con orientamento, costo = somma dei
+    // salti + salto massimo). Il bottom del layer 2 e' un corpo da 22 m piu' bande diagonali da 1-6 m
+    // fra le tacche del fianco: il greedy partiva dalla banda accanto alla seam, risaliva fino in
+    // alto e lasciava il corpo per ultimo (253-317 mm di ritorno). Il tour lo mette al suo posto nella
+    // catena. Le sospensioni (toppe assorbite lungo il cammino) restano: un'unita' gia' stampata e'
+    // saltata. GINGER_SP_TOUR=0 torna al greedy.
+    struct Stop { Unit *u; bool rev; };
+    // Larghezza di un'unita' (per touch/reach) e classificazione "maggiore": atomica o lunga
+    // (> 40 touch). Solo le maggiori entrano nel tour; le corte restano al greedy e alle sospensioni
+    // (misurato: il tour su TUTTE le unita' mette in sequenza anche le toppe che le sospensioni
+    // avrebbero assorbito lungo l'anello: 35.6 -> 71.7 m di travel sul piatto 3).
+    std::function<double(const ExtrusionEntity *)> ee_width = [&](const ExtrusionEntity *e) -> double {
+        if (const auto *pth = dynamic_cast<const ExtrusionPath *>(e)) return double(pth->width);
+        if (const auto *mp = dynamic_cast<const ExtrusionMultiPath *>(e)) return mp->paths.empty() ? 0. : double(mp->paths.front().width);
+        if (const auto *lp = dynamic_cast<const ExtrusionLoop *>(e)) return lp->paths.empty() ? 0. : double(lp->paths.front().width);
+        if (const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e))
+            for (const ExtrusionEntity *ch : c->entities) { const double w = ee_width(ch); if (w > 0.) return w; }
+        return 0.;
+    };
+    GCodeSPProfile::Scope *sp_prof_prep = GCodeSPProfile::enabled() ? new GCodeSPProfile::Scope(GCodeSPProfile::phRoutedPrep) : nullptr;
+    is_major.assign(units.size(), false);
+    for (size_t i = 0; i < units.size(); ++ i)
+        is_major[i] = long_unit(units[i], 4. * scale_(ee_width(units[i].ee)));
+    std::vector<Stop> tour;
+    static const bool use_tour = SinglePathEnv::get().tour;
+    // Sampled points of every unit (loops: entry anywhere).
+    std::vector<Points> samples(units.size());
+    for (size_t i = 0; i < units.size(); ++ i) {
+        Points pts;
+        units[i].ee->collect_points(pts);
+        const size_t stride = std::max<size_t>(1, pts.size() / 512);
+        for (size_t k = 0; k < pts.size(); k += stride)
+            samples[i].emplace_back(pts[k]);
+        if (! pts.empty() && (pts.size() - 1) % stride != 0)
+            samples[i].emplace_back(pts.back());
+    }
+    // Ginger (2026-09-09): confrontare due unita' voleva dire 512 campioni per 512, cioe' 262 mila
+    // distanze a coppia (assorbibilita' 1.0 s e decisioni 2.6 s sul knee). Qui i campioni di ogni
+    // unita' si ordinano per x UNA volta e la distanza minima da un punto si cerca a partire dalla
+    // sua x, fermandosi appena lo scarto in x da solo supera il migliore: stesso minimo e stesso
+    // campione della scansione lineare (a parita' di distanza vince l'indice originale piu' basso,
+    // che e' quello che teneva il `<` del ciclo). Le bbox dei campioni fanno da prefiltro.
+    struct SPt { Point p; uint32_t idx; };
+    std::vector<std::vector<SPt>> sorted_samples(units.size());
+    std::vector<char>             sorted_built(units.size(), 0);
+    auto sorted_of = [&](size_t i) -> const std::vector<SPt> & {
+        if (! sorted_built[i]) {
+            sorted_built[i] = 1;
+            sorted_samples[i].reserve(samples[i].size());
+            for (uint32_t k = 0; k < uint32_t(samples[i].size()); ++ k)
+                sorted_samples[i].push_back({ samples[i][k], k });
+            std::sort(sorted_samples[i].begin(), sorted_samples[i].end(), [](const SPt &a, const SPt &b) {
+                if (a.p.x() != b.p.x()) return a.p.x() < b.p.x();
+                if (a.p.y() != b.p.y()) return a.p.y() < b.p.y();
+                return a.idx < b.idx;
+            });
         }
-        // Closed single-path loop: look for suspension opportunities before committing to it.
-        best->done = true;
-        const ExtrusionPath &proto = best->loop->paths.front();
+        return sorted_samples[i];
+    };
+    std::vector<BoundingBox> sbb(units.size());
+    for (size_t i = 0; i < units.size(); ++ i)
+        for (const Point &q : samples[i])
+            sbb[i].merge(q);
+    auto bb_dist = [](const BoundingBox &bb, const Point &q) -> double {
+        const double dx = std::max(0., std::max(double(bb.min.x()) - double(q.x()), double(q.x()) - double(bb.max.x())));
+        const double dy = std::max(0., std::max(double(bb.min.y()) - double(q.y()), double(q.y()) - double(bb.max.y())));
+        return std::sqrt(dx * dx + dy * dy);
+    };
+    auto bb_gap = [](const BoundingBox &a, const BoundingBox &b) -> double {
+        const double dx = std::max(0., std::max(double(a.min.x()) - double(b.max.x()), double(b.min.x()) - double(a.max.x())));
+        const double dy = std::max(0., std::max(double(a.min.y()) - double(b.max.y()), double(b.min.y()) - double(a.max.y())));
+        return std::sqrt(dx * dx + dy * dy);
+    };
+    // Aggiorna (best2, best_idx, best_pt) con il campione piu' vicino a q, guardando solo quelli
+    // che possono migliorare il record. Il pareggio si spezza sull'indice originale, come prima.
+    auto nearest_sample = [](const std::vector<SPt> &S, const Point &q, double &best2, uint32_t &best_idx, Point &best_pt) {
+        auto consider = [&](const SPt &sp) {
+            const double d2 = (sp.p - q).cast<double>().squaredNorm();
+            if (d2 < best2 || (d2 == best2 && sp.idx < best_idx)) { best2 = d2; best_idx = sp.idx; best_pt = sp.p; }
+        };
+        size_t lo = size_t(std::lower_bound(S.begin(), S.end(), q.x(),
+                           [](const SPt &sp, coord_t x) { return sp.p.x() < x; }) - S.begin());
+        for (size_t k = lo; k < S.size(); ++ k) {
+            const double dx = double(S[k].p.x()) - double(q.x());
+            if (dx * dx > best2)
+                break; // oltre non puo' esserci un pari merito con indice piu' basso
+            consider(S[k]);
+        }
+        for (size_t k = lo; k-- > 0; ) {
+            const double dx = double(S[k].p.x()) - double(q.x());
+            if (dx * dx > best2)
+                break;
+            consider(S[k]);
+        }
+    };
+    // Una corta che sta entro `reach` da una maggiore SOSPENDIBILE ancora da stampare (anello a un
+    // path o path aperto) non va in greedy: la stampera' la sospensione, con ritorno corto.
+    // (Layer 31: 6 toppe corte in catena greedy 58+121+239+144 mm prima dell'anello che le
+    // avrebbe assorbite tutte a costo ~0.)
+    auto suspendable = [](const Unit &u) -> bool {
+        if (u.loop != nullptr) return u.loop->paths.size() == 1;
+        return ! u.atomic && dynamic_cast<const ExtrusionPath *>(u.ee) != nullptr;
+    };
+    auto absorbable = [&](const Unit &sh) -> bool {
+        const size_t si = size_t(&sh - units.data());
+        Points entries;
+        if (sh.loop != nullptr)
+            entries = samples[si];
+        else {
+            entries.emplace_back(sh.ee->first_point());
+            if (! sh.fixed)
+                entries.emplace_back(sh.ee->last_point());
+        }
+        if (entries.empty())
+            return false;
+        BoundingBox ebb;
+        for (const Point &q : entries)
+            ebb.merge(q);
+        for (size_t j = 0; j < units.size(); ++ j)
+            if (is_major[j] && ! units[j].done && suspendable(units[j])) {
+                const double reach = reach_w_g * scale_(ee_width(units[j].ee));
+                if (bb_gap(ebb, sbb[j]) > reach)
+                    continue; // nessun campione puo' stare entro reach
+                const std::vector<SPt> &S = sorted_of(j);
+                double   best2 = std::numeric_limits<double>::max();
+                uint32_t bi    = std::numeric_limits<uint32_t>::max();
+                Point    bp;
+                for (const Point &e : entries) {
+                    nearest_sample(S, e, best2, bi, bp);
+                    if (std::sqrt(best2) <= reach)
+                        return true; // stesso confronto di prima, sulla stessa distanza
+                }
+            }
+        return false;
+    };
+    // Campioni ridotti per la geometria del tour (<= 128 punti per anello, ~20 mm su un anello di
+    // 2.5 m): il tour decide un ordine, non un vertice; i 512 campioni fini restano per contatti,
+    // assorbimenti e per il punto di inizio del piano (misurato: a 24 campioni l'inizio pianificato
+    // cadeva fino a 40 mm dalla testa e i cambi layer dello stool passavano da 1 a 115).
+    std::vector<Points> tour_samples(units.size());
+    for (size_t i = 0; i < units.size(); ++ i) {
+        const size_t stride = std::max<size_t>(1, samples[i].size() / 128);
+        for (size_t k = 0; k < samples[i].size(); k += stride)
+            tour_samples[i].emplace_back(samples[i][k]);
+    }
+    // Entry cost of a stop from `from`; `exit` receives where the head ends up.
+    auto stop_cost = [&](const Stop &st, const Point &from, Point &exit) -> double {
+        const size_t i = size_t(st.u - units.data());
+        if (st.u->loop != nullptr) {
+            double best = std::numeric_limits<double>::max();
+            for (const Point &pt : tour_samples[i]) {
+                const double d = (pt - from).cast<double>().norm();
+                if (d < best) { best = d; exit = pt; }
+            }
+            return best;
+        }
+        const Point a = st.rev ? st.u->ee->last_point() : st.u->ee->first_point();
+        exit = st.rev ? st.u->ee->first_point() : st.u->ee->last_point();
+        return (a - from).cast<double>().norm();
+    };
+    // Fermate del tour: le maggiori piu' le corte che nessuna maggiore sospendibile puo' assorbire
+    // (layer 1: due toppe sulla punta del braccio a 60-70 mm da ogni banda restavano per ultime,
+    // 250 mm di ritorno).
+    // Ginger (2026-09-08, figure con support, layer 101 e 148-170): un'unita' corta FUORI reach da
+    // ogni maggiore sospendibile (un top da 6 mm a 100 mm dallo sparse, il tronco del support a
+    // 30-50 mm dal wall) finiva nel tour, dove un anello e' UNA fermata con uscita = entrata: la
+    // fermata costava il viaggio intero dalla seam (346 e 427 mm, per ultima). Regola adattiva:
+    // se il maggiore sospendibile piu' vicino e' piu' vicino di qualunque altra fermata del tour,
+    // l'unita' gli viene ASSEGNATA e diventa un suo contatto anche oltre reach (costo 2 d contro
+    // il viaggio della fermata).
+    // Ginger ("le N cordoni non hanno senso su 1 m^2, serve una versione
+    // adattiva"): niente soglie. Ogni unita' corta e' o CONTATTO di un maggiore sospendibile (costo
+    // = deviazione dal vertice piu' vicino e ritorno) o FERMATA del tour (costo = inserimento nel
+    // tour dei maggiori): vince il costo minore, misurato in mm su questo layer. Il reach (12 w)
+    // resta solo come corsia veloce per le unita' addossate a un maggiore.
+    delete sp_prof_prep;
+    std::vector<char> absorb_reach(units.size(), 0);
+    { GCodeSPProfile::Scope sp_prof_abs(GCodeSPProfile::phRoutedAbsorb);
+    for (size_t i = 0; i < units.size(); ++ i)
+        absorb_reach[i] = ! is_major[i] && absorbable(units[i]);
+    }
+    std::vector<int>  assigned(units.size(), -1);
+    std::vector<bool> in_tour(units.size(), false);
+    for (size_t i = 0; i < units.size(); ++ i)
+        in_tour[i] = is_major[i];
+    // Costruzione del tour dalla testa `head` (greedy + ricerca locale); sum_out/mx_out = somma e
+    // massimo dei salti. Usata sia per l'emissione sia per il PIANO della seam (plan_start).
+    auto build_tour = [&](const Point &head, std::vector<Stop> &tour_out, bool dbg, double &sum_out, double &mx_out, Point &end_out) {
+        GCodeSPProfile::Scope sp_prof_scope(GCodeSPProfile::phRoutedTour);
+        tour_out.clear();
+        auto tour_cost = [&](const std::vector<Stop> &t) -> double {
+            Point  pp = head, e;
+            double sum = 0., mx = 0.;
+            for (const Stop &st : t) {
+                const double d = stop_cost(st, pp, e);
+                sum += d; mx = std::max(mx, d); pp = e;
+            }
+            return sum + mx;
+        };
+        // Greedy start over the majors (nearest entry from the running head).
+        std::vector<bool> gtaken(units.size(), false);
+        size_t n_major = 0;
+        for (size_t i = 0; i < units.size(); ++ i) if (in_tour[i]) ++ n_major;
+        Point gp = head;
+        for (size_t n = 0; n < n_major; ++ n) {
+            Stop   best { nullptr, false };
+            Point  best_exit;
+            double bd = std::numeric_limits<double>::max();
+            for (size_t i = 0; i < units.size(); ++ i)
+                if (in_tour[i] && ! gtaken[i])
+                    for (int r = 0; r < (units[i].loop != nullptr || units[i].fixed ? 1 : 2); ++ r) {
+                        Point e;
+                        const Stop st { &units[i], r == 1 };
+                        const double d = stop_cost(st, gp, e);
+                        if (d < bd) { bd = d; best = st; best_exit = e; }
+                    }
+            gtaken[size_t(best.u - units.data())] = true;
+            tour_out.push_back(best);
+            gp = best_exit;
+        }
+        // Ricerca locale (2026-09-08, misurato dalla sessione parallela sul knee: build_tour = 1139 s
+        // su 1145 s di export, 5 ore sul piatto 3 forzato a concentrico). Prima ogni candidato
+        // (6 n^2 per passata) ricostruiva il tour e lo ricostava in O(n x campioni) con copie di
+        // vettori. Ora i punti di ingresso/uscita di ogni fermata sono FISSI dentro la passata
+        // (anello: entrata calcolata dal tour corrente; path: i due capi, scambiati dal verso) e un
+        // candidato costa O(n) senza allocazioni; le entrate degli anelli si ricalcolano solo dopo
+        // una mossa accettata. Passate <= 20.
+        if (use_tour && tour_out.size() >= 2 && tour_out.size() <= 200) {
+            const size_t n = tour_out.size();
+            std::vector<Point> loop_in(units.size());
+            auto refresh_loop_in = [&](const std::vector<Stop> &t) {
+                Point pp = head, e;
+                for (const Stop &st : t) {
+                    stop_cost(st, pp, e);
+                    if (st.u->loop != nullptr) loop_in[size_t(st.u - units.data())] = e;
+                    pp = e;
+                }
+            };
+            auto eval_fixed = [&](const std::vector<Stop> &t) -> double {
+                Point  pp = head;
+                double sum = 0., mx = 0.;
+                for (const Stop &st : t) {
+                    Point in, out;
+                    if (st.u->loop != nullptr) { in = out = loop_in[size_t(st.u - units.data())]; }
+                    else { in = st.rev ? st.u->ee->last_point() : st.u->ee->first_point(); out = st.rev ? st.u->ee->first_point() : st.u->ee->last_point(); }
+                    const double d = (in - pp).cast<double>().norm();
+                    sum += d; mx = std::max(mx, d); pp = out;
+                }
+                return sum + mx;
+            };
+            refresh_loop_in(tour_out);
+            double cur_cost = eval_fixed(tour_out);
+            std::vector<Stop> cand;
+            cand.reserve(n);
+            bool improved = true;
+            // Sforzo limitato sui tour grandi: or-opt e' O(n^3) per passata.
+            const int    max_pass = n > 150 ? 2 : (n > 60 ? 6 : 20);
+            const size_t max_len  = n > 150 ? 1 : 3;
+            for (int pass = 0; improved && pass < max_pass; ++ pass) {
+                improved = false;
+                // Orientation flips.
+                for (size_t i = 0; i < n; ++ i)
+                    if (tour_out[i].u->loop == nullptr && ! tour_out[i].u->fixed) {
+                        tour_out[i].rev = ! tour_out[i].rev;
+                        const double c = eval_fixed(tour_out);
+                        if (c < cur_cost - 1.) { cur_cost = c; improved = true; } else tour_out[i].rev = ! tour_out[i].rev;
+                    }
+                // Or-opt: move a block of 1..3 stops elsewhere, straight or reversed (first improvement).
+                for (size_t len = 1; len <= max_len && len < n; ++ len)
+                    for (size_t i = 0; i + len <= n; ++ i) {
+                        bool done_move = false;
+                        for (size_t j = 0; j + len <= n && ! done_move; ++ j) {
+                            if (j == i) continue;
+                            for (int r = 0; r < 2 && ! done_move; ++ r) {
+                                cand.clear();
+                                for (size_t k = 0; k < n; ++ k) {
+                                    if (k >= i && k < i + len) continue;
+                                    if (cand.size() == j) {
+                                        for (size_t q = 0; q < len; ++ q) {
+                                            Stop st = r == 0 ? tour_out[i + q] : tour_out[i + len - 1 - q];
+                                            if (r == 1 && st.u->loop == nullptr && ! st.u->fixed) st.rev = ! st.rev;
+                                            cand.push_back(st);
+                                        }
+                                    }
+                                    cand.push_back(tour_out[k]);
+                                }
+                                if (cand.size() == j)
+                                    for (size_t q = 0; q < len; ++ q) {
+                                        Stop st = r == 0 ? tour_out[i + q] : tour_out[i + len - 1 - q];
+                                        if (r == 1 && st.u->loop == nullptr && ! st.u->fixed) st.rev = ! st.rev;
+                                        cand.push_back(st);
+                                    }
+                                const double c = eval_fixed(cand);
+                                if (c < cur_cost - 1.) { tour_out = cand; refresh_loop_in(tour_out); cur_cost = eval_fixed(tour_out); improved = true; done_move = true; }
+                            }
+                        }
+                        if (done_move) break;
+                    }
+                // 2-opt: reverse a segment (orientations flipped), first improvement per i.
+                for (size_t i = 0; i + 1 < n; ++ i)
+                    for (size_t j = i + 1; j < n; ++ j) {
+                        cand = tour_out;
+                        std::reverse(cand.begin() + i, cand.begin() + j + 1);
+                        for (size_t k = i; k <= j; ++ k) if (cand[k].u->loop == nullptr && ! cand[k].u->fixed) cand[k].rev = ! cand[k].rev;
+                        const double c = eval_fixed(cand);
+                        if (c < cur_cost - 1.) { tour_out = cand; refresh_loop_in(tour_out); cur_cost = eval_fixed(tour_out); improved = true; break; }
+                    }
+            }
+        }
+        static const bool tour_dbg = SinglePathEnv::get().route_dbg;
+        {
+            Point  pp = head, e;
+            double mx = 0., sum = 0.;
+            for (const Stop &st : tour_out) { const double d = stop_cost(st, pp, e); sum += d; mx = std::max(mx, d); pp = e; }
+            sum_out = sum; mx_out = mx; end_out = pp;
+            if (dbg && tour_dbg) std::fprintf(stderr, "[ROUTE] z=%.1f tour di %zu maggiori su %zu unita': salti %.0f mm, massimo %.0f mm (%s)\n",
+                         this->m_layer != nullptr ? this->m_layer->print_z : 0., tour_out.size(), units.size(), sum * SCALING_FACTOR, mx * SCALING_FACTOR,
+                         use_tour ? "ottimizzato" : "greedy");
+        }
+    };
+    {
+        GCodeSPProfile::Scope sp_prof_scope(GCodeSPProfile::phRoutedDecide);
+        // Tour dei soli maggiori dalla testa reale; poi ogni corta fuori reach sceglie fra contatto e fermata.
+        const Point       head0 = plan_head != nullptr ? *plan_head : this->last_pos();
+        std::vector<Stop> t0;
+        double            sum0 = 0., mx0 = 0.;
+        Point             end0 = head0;
+        build_tour(head0, t0, false, sum0, mx0, end0);
+        // Punti di uscita lungo il tour (e_0 = testa) e di entrata di ogni fermata.
+        std::vector<Point> exits { head0 }, entries;
+        for (const Stop &st : t0) {
+            Point e;
+            stop_cost(st, exits.back(), e);
+            entries.emplace_back(st.u->loop != nullptr ? e : (st.rev ? st.u->ee->last_point() : st.u->ee->first_point()));
+            exits.emplace_back(e);
+        }
+        auto dist = [](const Point &a, const Point &b) { return (a - b).cast<double>().norm(); };
+        // Passo 0 (2026-09-08, figure con support, layer 130): anche un MAGGIORE aperto (top
+        // monotonico con i capi a piu' di 24 w) puo' costare meno come contatto di un anello
+        // sospendibile (d(v,a) + d(v,b): entra da un capo, esce dall'altro, torna) che come fermata
+        // del tour (dove l'anello e' una fermata sola: il top attaccato alla lining ma lontano dalla
+        // seam costava 419 mm per ultimo). Se vince il contatto perde le proprie sospensioni:
+        // e' nel prezzo. Gli anelli lunghi restano fermate.
+        {
+            bool changed = false;
+            for (size_t i = 0; i < units.size(); ++ i) {
+                if (! is_major[i] || units[i].loop != nullptr) continue;
+                const Unit &U = units[i];
+                int    bl = -1;
+                double c_abs = std::numeric_limits<double>::max();
+                for (size_t j = 0; j < units.size(); ++ j)
+                    if (j != i && is_major[j] && units[j].loop != nullptr && suspendable(units[j])) {
+                        // il minimo di d(v,a) + d(v,b) non puo' scendere sotto le due distanze
+                        // dalla bbox dei campioni: se anche cosi' non batte il record, si salta
+                        if (bb_dist(sbb[j], U.ee->first_point()) + bb_dist(sbb[j], U.ee->last_point()) >= c_abs)
+                            continue;
+                        for (const Point &v : samples[j]) {
+                            const double c = dist(v, U.ee->first_point()) + dist(v, U.ee->last_point());
+                            if (c < c_abs) { c_abs = c; bl = int(j); }
+                        }
+                    }
+                if (bl < 0) continue;
+                // Costo come fermata: la sua posizione attuale nel tour t0 (prev -> in, out -> next, meno prev -> next).
+                double c_ins = std::numeric_limits<double>::max();
+                for (size_t k = 0; k < t0.size(); ++ k)
+                    if (t0[k].u == &units[i]) {
+                        const Point &prev = exits[k];
+                        const Point  in   = t0[k].rev ? U.ee->last_point() : U.ee->first_point();
+                        const Point  out  = t0[k].rev ? U.ee->first_point() : U.ee->last_point();
+                        double c = dist(prev, in);
+                        if (k + 1 < entries.size()) c += dist(out, entries[k + 1]) - dist(prev, entries[k + 1]);
+                        c_ins = c;
+                    }
+                if (c_abs < c_ins) {
+                    assigned[i] = bl;
+                    is_major[i] = false;
+                    in_tour[i]  = false;
+                    changed     = true;
+                }
+            }
+            if (changed) {
+                // Tour dei maggiori rimasti, per le decisioni delle corte.
+                t0.clear(); exits.assign(1, head0); entries.clear();
+                build_tour(head0, t0, false, sum0, mx0, end0);
+                for (const Stop &st : t0) {
+                    Point e;
+                    stop_cost(st, exits.back(), e);
+                    entries.emplace_back(st.u->loop != nullptr ? e : (st.rev ? st.u->ee->last_point() : st.u->ee->first_point()));
+                    exits.emplace_back(e);
+                }
+            }
+        }
+        own_cost.assign(units.size(), std::numeric_limits<double>::max());
+        for (size_t i = 0; i < units.size(); ++ i) {
+            if (is_major[i] || assigned[i] >= 0) continue;
+            const Unit &U = units[i];
+            // Costo come contatto del maggiore sospendibile piu' vicino: dal vertice v all'entrata,
+            // dall'uscita a v (anello: 2 d).
+            int    bl = -1;
+            double c_abs = std::numeric_limits<double>::max();
+            for (size_t j = 0; j < units.size(); ++ j)
+                if (j != i && is_major[j] && suspendable(units[j])) {
+                    double best = std::numeric_limits<double>::max();
+                    if (U.loop != nullptr) {
+                        // 2 x la distanza minima fra i due insiemi di campioni: il doppio ciclo
+                        // 512 x 512 diventa una ricerca potata per ogni campione della maggiore.
+                        if (2. * bb_gap(sbb[i], sbb[j]) >= c_abs)
+                            continue; // non puo' battere il record
+                        const std::vector<SPt> &S = sorted_of(i);
+                        double   best2 = std::numeric_limits<double>::max();
+                        uint32_t bi    = std::numeric_limits<uint32_t>::max();
+                        Point    bp;
+                        for (const Point &v : samples[j]) {
+                            const double lb = bb_dist(sbb[i], v);
+                            if (lb * lb >= best2)
+                                continue; // da qui nessun campione di i puo' migliorare il minimo
+                            nearest_sample(S, v, best2, bi, bp);
+                        }
+                        // insieme vuoto: la scansione lineare dava 2 x DBL_MAX, cioe' infinito
+                        best = best2 == std::numeric_limits<double>::max() ?
+                               std::numeric_limits<double>::infinity() : 2. * std::sqrt(best2);
+                    } else {
+                        if (bb_dist(sbb[j], U.ee->first_point()) + bb_dist(sbb[j], U.ee->last_point()) >= c_abs)
+                            continue;
+                        for (const Point &v : samples[j])
+                            best = std::min(best, dist(v, U.ee->first_point()) + dist(v, U.ee->last_point()));
+                    }
+                    if (best < c_abs) { c_abs = best; bl = int(j); }
+                }
+            own_cost[i] = c_abs;
+            if (absorb_reach[i]) continue;
+            // Costo come fermata: inserimento piu' economico nel tour dei maggiori (ogni posizione,
+            // entrambi i versi; dopo l'ultima fermata solo l'andata).
+            double c_ins = std::numeric_limits<double>::max();
+            for (int r = 0; r < (U.loop != nullptr || U.fixed ? 1 : 2); ++ r)
+                for (size_t k = 0; k < exits.size(); ++ k) {
+                    Point ue, ux;
+                    if (U.loop != nullptr) {
+                        double   best2 = std::numeric_limits<double>::max();
+                        uint32_t bi    = std::numeric_limits<uint32_t>::max();
+                        nearest_sample(sorted_of(i), exits[k], best2, bi, ue);
+                        ux = ue;
+                    } else {
+                        ue = r == 0 ? U.ee->first_point() : U.ee->last_point();
+                        ux = r == 0 ? U.ee->last_point()  : U.ee->first_point();
+                    }
+                    double c = dist(exits[k], ue);
+                    if (k < entries.size())
+                        c += dist(ux, entries[k]) - dist(exits[k], entries[k]);
+                    c_ins = std::min(c_ins, c);
+                }
+            if (bl >= 0 && c_abs <= c_ins)
+                assigned[i] = bl;
+            else
+                in_tour[i] = true;
+        }
+        static const bool adbg = SinglePathEnv::get().route_dbg;
+        if (adbg && plan_start == nullptr) {
+            size_t na = 0, nt = 0, nr = 0;
+            for (size_t i = 0; i < units.size(); ++ i) if (! is_major[i]) { if (absorb_reach[i]) ++ nr; else if (assigned[i] >= 0) ++ na; else ++ nt; }
+            std::fprintf(stderr, "[ROUTE] z=%.1f corte: %zu entro reach, %zu assegnate per costo, %zu fermate del tour\n",
+                         this->m_layer != nullptr ? this->m_layer->print_z : 0., nr, na, nt);
+        }
+    }
+    if (plan_start != nullptr) {
+        // Ginger (2026-09-07, figure plate 3, layer 1-3): la seam del muro (hook) si appuntava sull'entrata
+        // dell'infill piu' vicina alla testa; da li' il tour delle bande del bottom era costretto a un
+        // ritorno da 150-200 mm. Qui si prova ogni capo di ogni fermata del tour come inizio e si
+        // sceglie quello con costo minimo = salto testa->inizio (il cambio layer) + salti del tour +
+        // salto massimo. La seam del muro va li' (anello chiuso: costo zero).
+        const Point head   = *plan_head;
+        double      best_c = std::numeric_limits<double>::max();
+        Point       best_s = head;
+        bool        found  = false;
+        std::vector<Stop> best_t;
+        const bool  first_layer_plan = this->m_layer != nullptr && this->m_layer->id() == 0;
+        // Lookahead: dove puo' cominciare l'infill del layer sopra (capi dei path, campioni degli
+        // anelli). La distanza dalla FINE del tour al piu' vicino e' il prossimo cambio layer:
+        // senza, il layer N sceglieva un tour che scaricava 186 mm sul cambio verso N+1 (L183/184).
+        Points next_pts;
+        if (plan_next != nullptr)
+            next_pts.emplace_back(*plan_next); // isola successiva nello stesso layer: la partenza va li'
+        else if (this->m_layer != nullptr && this->m_layer->upper_layer != nullptr) {
+            const PrintRegionConfig *scan_cfg = nullptr;
+            std::function<void(const ExtrusionEntity *)> scan = [&](const ExtrusionEntity *e) {
+                if (const auto *c = dynamic_cast<const ExtrusionEntityCollection *>(e)) {
+                    // A fill collection may be empty (see process_layer): it has no first_point().
+                    if (c->entities.empty())
+                        return;
+                    if (c->no_sort) {
+                        next_pts.emplace_back(c->first_point());
+                        // A surface_start_at_wall surface is entered only at its first point: its last
+                        // point is the island centre.
+                        if (! is_surface_from_wall(*c, *scan_cfg, false))
+                            next_pts.emplace_back(c->last_point());
+                        return;
+                    }
+                    for (const ExtrusionEntity *ch : c->entities) scan(ch);
+                    return;
+                }
+                if (dynamic_cast<const ExtrusionLoop *>(e) != nullptr) {
+                    Points pts;
+                    e->collect_points(pts);
+                    const size_t stride = std::max<size_t>(1, pts.size() / 64);
+                    for (size_t k = 0; k < pts.size(); k += stride) next_pts.emplace_back(pts[k]);
+                    return;
+                }
+                next_pts.emplace_back(e->first_point());
+                next_pts.emplace_back(e->last_point());
+            };
+            for (const LayerRegion *lr : this->m_layer->upper_layer->regions()) {
+                scan_cfg = &lr->region().config();
+                for (const ExtrusionEntity *e : lr->fills.entities)
+                    if (e->role() != erIroning)
+                        scan(e);
+            }
+        }
+        auto try_start = [&](const Point &sp) {
+            std::vector<Stop> t;
+            double sum = 0., mx = 0.;
+            Point  end = sp;
+            build_tour(sp, t, false, sum, mx, end);
+            // Al primo layer il salto testa->inizio viene dallo skirt, sopra il piano vuoto:
+            // non e' un cambio layer, non conta.
+            // I salti di cambio layer (d0 in arrivo, dnext in partenza) pesano GINGER_SP_CHANGE_W
+            // (default 1.5) rispetto ai salti dentro il layer: "il cambio layer e' la cosa piu'
+            // delicata".
+            static const double change_w2 = SinglePathEnv::get().change_w;
+            const double d0 = (first_layer_plan ? 0. : (sp - head).cast<double>().norm()) * change_w2;
+            double dnext = 0.;
+            if (! next_pts.empty()) {
+                dnext = std::numeric_limits<double>::max();
+                for (const Point &np : next_pts) dnext = std::min(dnext, (np - end).cast<double>().norm());
+                dnext *= change_w2;
+            }
+            const double c = d0 + sum + dnext + std::max(mx, std::max(d0, dnext));
+            if (c < best_c) { best_c = c; best_s = sp; found = true; best_t = t; }
+        };
+        // Candidati di inizio: solo i K piu' vicini alla testa (GINGER_SP_PLAN_K, default 8; al primo
+        // layer 16 perche' l'arrivo dallo skirt non conta). Ogni candidato costa un build_tour: con
+        // tutti i capi di tutte le fermate erano 2 n tour per layer.
+        Points all_cands;
+        if (plan_candidates != nullptr && ! plan_candidates->empty()) {
+            // Inizi imposti (ancore rib di questo layer): la seam DEVE stare in un rib, il tour
+            // decide in quale.
+            all_cands = *plan_candidates;
+        } else
+        for (size_t i = 0; i < units.size(); ++ i)
+            if (in_tour[i]) {
+                if (units[i].loop != nullptr) {
+                    double bd = std::numeric_limits<double>::max();
+                    Point  bp;
+                    for (const Point &pt : samples[i]) { const double d = (pt - head).cast<double>().norm(); if (d < bd) { bd = d; bp = pt; } }
+                    if (bd < std::numeric_limits<double>::max()) all_cands.emplace_back(bp);
+                } else {
+                    all_cands.emplace_back(units[i].ee->first_point());
+                    if (! units[i].fixed)
+                        all_cands.emplace_back(units[i].ee->last_point());
+                }
+            }
+        {
+            static const size_t plan_k = [] { const char *v = std::getenv("GINGER_SP_PLAN_K"); return v ? size_t(std::atoi(v)) : size_t(8); }();
+            const size_t k = first_layer_plan ? 2 * plan_k : plan_k;
+            if (all_cands.size() > k) {
+                std::stable_sort(all_cands.begin(), all_cands.end(), [&](const Point &a, const Point &b) {
+                    return (a - head).cast<double>().squaredNorm() < (b - head).cast<double>().squaredNorm(); });
+                all_cands.resize(k);
+            }
+        }
+        for (const Point &sp : all_cands)
+            try_start(sp);
+        if (found) {
+            *plan_start = best_s;
+            s_single_path_planned_tour.start = best_s;
+            s_single_path_planned_tour.stops.clear();
+            for (const Stop &st : best_t)
+                s_single_path_planned_tour.stops.emplace_back(st.u->ee, st.rev);
+            s_single_path_planned_tour.valid = true;
+            s_single_path_planned_tour.cost  = best_c;
+            static const bool pdbg = SinglePathEnv::get().route_dbg;
+            if (pdbg)
+                std::fprintf(stderr, "[ROUTE] z=%.1f piano seam: inizio (%.1f,%.1f) a %.0f mm dalla testa, costo %.0f mm\n",
+                             this->m_layer != nullptr ? this->m_layer->print_z : 0., best_s.x() * SCALING_FACTOR, best_s.y() * SCALING_FACTOR,
+                             (best_s - head).cast<double>().norm() * SCALING_FACTOR, best_c * SCALING_FACTOR);
+            return std::string("planned");
+        }
+        return std::string();
+    }
+    {
+        bool reused = false;
+        if (s_single_path_planned_tour.valid &&
+            (s_single_path_planned_tour.start - this->last_pos()).cast<double>().norm() < scale_(5.)) {
+            std::vector<Stop> t;
+            for (const auto &ps : s_single_path_planned_tour.stops) {
+                Unit *u = nullptr;
+                for (Unit &v : units) if (v.ee == ps.first) { u = &v; break; }
+                if (u == nullptr) { t.clear(); break; }
+                t.push_back({ u, ps.second });
+            }
+            size_t n_in = 0;
+            for (size_t i = 0; i < units.size(); ++ i) if (in_tour[i]) ++ n_in;
+            if (! t.empty() && t.size() == n_in) {
+                tour   = t;
+                reused = true;
+                static const bool rdbg = SinglePathEnv::get().route_dbg;
+                if (rdbg) {
+                    Point pp = this->last_pos(), e; double sum = 0., mx = 0.;
+                    for (const Stop &st : tour) { const double d = stop_cost(st, pp, e); sum += d; mx = std::max(mx, d); pp = e; }
+                    std::fprintf(stderr, "[ROUTE] z=%.1f tour pianificato riusato: %zu fermate, salti %.0f mm, massimo %.0f mm\n",
+                                 this->m_layer != nullptr ? this->m_layer->print_z : 0., tour.size(), sum * SCALING_FACTOR, mx * SCALING_FACTOR);
+                }
+            }
+        }
+        s_single_path_planned_tour.valid = false;
+        if (! reused) {
+            double sum = 0., mx = 0.;
+            Point  end;
+            build_tour(this->last_pos(), tour, true, sum, mx, end);
+        }
+    }
+    emit_suspended = [&](Unit &un, bool rev, int depth) {
+        const Point cur = this->last_pos();
+        if (depth >= kMaxDepth) {
+            emit_unit(un);
+            return;
+        }
+        static const bool route_dbg = SinglePathEnv::get().route_dbg;
+        // Ginger (figure plate 3, layer 1-2: "un travel di 317 mm ai primi layer
+        // e' la prima causa di layer shift"): anche un PATH APERTO (la spazzata monotonica del
+        // bottom/top, una sola polilinea da metri) si sospende come un anello: entrata dal capo piu'
+        // vicino, ai vertici che sfiorano una toppa laterale la si stampa e si riprende dallo stesso
+        // vertice. Prima le 24 toppe laterali del layer 2 restavano per la fine, in catena greedy
+        // (317 mm, 176 mm al layer 1).
+        const ExtrusionPath *open_path = (un.loop == nullptr && ! un.atomic) ? dynamic_cast<const ExtrusionPath *>(un.ee) : nullptr;
+        if (open_path == nullptr && (un.loop == nullptr || un.loop->paths.size() != 1)) {
+            if (route_dbg && un.loop != nullptr)
+                std::fprintf(stderr, "[ROUTE] z=%.1f loop con %zu path (%.0f mm): emesso intero, niente sospensione\n",
+                             this->m_layer != nullptr ? this->m_layer->print_z : 0., un.loop->paths.size(), un.loop->length() * SCALING_FACTOR);
+            emit_unit(un);
+            return;
+        }
+        // Closed single-path loop or open path: look for suspension opportunities before committing to it.
+        un.done = true;
+        const ExtrusionPath &proto = open_path != nullptr ? *open_path : un.loop->paths.front();
+        // Ginger (figure plate 3, layer 95): a 4 cordoni un pezzetto di sparse
+        // a 10 mm dall'anello (accanto a un bridge) non veniva sospeso e restava per ultimo: 298 mm
+        // per andarci, layer finito lontano dalla seam e cambio layer che paga il ritorno (67 cambi
+        // >= 50 mm, 14 m). Una deviazione di 20 mm andata e ritorno costa un decimo. Sonda
+        // GINGER_SP_TOUCH_W=<cordoni> per misurare altri valori.
+        // Misurato (plate 3): allargare a 12w anche i salti del CLUSTER peggiora tutto (top in catena
+        // 34 -> 234, travel sparse 17.4 -> 20.9 m): il cluster trascina la testa lontano dall'anello.
+        // Quindi: touch = 4w per i salti fra unita' del cluster, reach = 12w solo per i CONTATTI di
+        // sospensione (deviazione dall'anello e ritorno).
+        static const double reach_w = SinglePathEnv::get().touch_w;
         const double         touch = 4. * scale_(double(proto.width));
-        // Rotate a copy of the loop so it starts at the point nearest the head (free seam).
-        ExtrusionLoop lp = *best->loop;
-        lp.split_at(cur, false);
-        const Polyline &poly = lp.paths.front().polyline;
+        const double         reach = reach_w * scale_(double(proto.width));
+        // Rotate a copy of the loop so it starts at the point nearest the head (free seam); an open
+        // path is entered from its nearer end.
+        ExtrusionLoop lp;
+        Polyline      open_poly;
+        ExtrusionPath open_oriented; // Ginger (2026-10-01): il path intero, cosi' i ritagli portano le larghezze
+        if (open_path != nullptr) {
+            open_oriented = *open_path;
+            if (rev) // orientamento deciso dal tour (non il capo piu' vicino: conta dove si esce)
+                open_oriented.reverse();
+            open_poly = open_oriented.polyline;
+        } else {
+            lp = *un.loop;
+            lp.split_at(cur, false);
+        }
+        const Polyline &poly = open_path != nullptr ? open_poly : lp.paths.front().polyline;
         // Contacts: for every unprinted unit, the loop vertex nearest to one of its entries.
         struct Contact { size_t idx; Unit *unit; };
         std::vector<Contact> contacts;
         if (poly.size() >= 3)
             for (Unit &u : units)
                 if (! u.done) {
+                    // Ginger (2026-09-07, figure plate 3, layer 118): un anello chiuso LUNGO adiacente a un
+                    // anellino non e' un "contatto" da stampare intero dentro la sospensione dell'anellino
+                    // (2609 mm emessi senza le proprie sospensioni, 90 top raggiungibili lasciati per la
+                    // fine del layer su 20 anelli, 6.1 m di travel). Resta al giro principale.
+                    if (depth + 1 >= kMaxDepth && long_unit(u, touch) && assigned[size_t(&u - units.data())] != int(&un - units.data()))
+                        continue;
                     Points entries;
                     if (u.loop != nullptr) {
                         Points pts;
@@ -5612,13 +7496,13 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                         const size_t stride = std::max<size_t>(1, pts.size() / 64);
                         for (size_t k = 0; k < pts.size(); k += stride)
                             entries.emplace_back(pts[k]);
-                    } else if (u.atomic)
+                    } else {
                         entries.emplace_back(u.ee->first_point());
-                    else {
-                        entries.emplace_back(u.ee->first_point());
-                        entries.emplace_back(u.ee->last_point());
+                        if (! u.fixed)
+                            entries.emplace_back(u.ee->last_point());
                     }
-                    double bdist = touch;
+                    // Unita' assegnata a questo maggiore: contatto anche oltre reach.
+                    double bdist = assigned[size_t(&u - units.data())] == int(&un - units.data()) ? std::numeric_limits<double>::max() : reach;
                     size_t bidx  = std::numeric_limits<size_t>::max();
                     for (size_t i = 0; i < poly.size(); ++ i)
                         for (const Point &e : entries) {
@@ -5628,23 +7512,71 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
                     if (bidx != std::numeric_limits<size_t>::max())
                         contacts.push_back({ bidx, &u });
                 }
+        if (route_dbg) {
+            size_t left = 0;
+            for (const Unit &u : units) if (! u.done) ++ left;
+            std::fprintf(stderr, "[ROUTE] z=%.1f %s %.0f mm: %zu vertici, %zu contatti, %zu unita restanti, touch=%.1f, capi (%.0f,%.0f)/(%.0f,%.0f)\n",
+                         this->m_layer != nullptr ? this->m_layer->print_z : 0., open_path != nullptr ? "path" : "loop",
+                         proto.polyline.length() * SCALING_FACTOR, poly.size(), contacts.size(), left, touch * SCALING_FACTOR,
+                         poly.first_point().x() * SCALING_FACTOR, poly.first_point().y() * SCALING_FACTOR,
+                         poly.last_point().x() * SCALING_FACTOR, poly.last_point().y() * SCALING_FACTOR);
+        }
         if (contacts.empty()) {
-            // No neighbour to interleave: print the loop whole (identical to the plain path,
-            // including seam gap clipping and wipe handling).
-            gcode += this->extrude_entity(*best->ee, extrusion_name);
-            continue;
+            // No neighbour to interleave: print the unit whole (identical to the plain path,
+            // including seam gap clipping and wipe handling; open paths from the nearer end).
+            if (open_path != nullptr) {
+                gcode += this->extrude_path(open_oriented, extrusion_name);
+            } else
+                gcode += this->extrude_entity(*un.ee, extrusion_name);
+            return;
         }
         std::sort(contacts.begin(), contacts.end(), [](const Contact &l, const Contact &r) { return l.idx < r.idx; });
+        // Ginger (2026-10-09, knee + Bar Stool): nessun arco piu' corto di 1.5 cordoni fra due sospensioni. Un
+        // contatto accanto all'inizio dell'anello, alla sua fine o al contatto precedente lasciava un tratto di
+        // 0.2-2.5 mm stampato fra due travel (13 mozziconi sul knee, 3 sul Bar Stool piatto 2): lo stesso cordone,
+        // isolato solo dall'ordine. Il contatto troppo vicino si aggancia al punto di sospensione precedente (o
+        // all'inizio: l'unita' si stampa prima e l'anello parte intero); la coda corta dopo l'ultima sospensione
+        // si stampa prima di essa, e la sospensione passa alla fine dell'anello. Stessa geometria, altro ordine.
+        // "Corto" con lo stesso metro di Fill::drop_stray_fragments, l'INGOMBRO (lato massimo del riquadro sotto
+        // 1.5 cordoni), non la lunghezza: un arco a V da 3.6 mm in un riquadro di 1.9 x 2.3 e' un mozzicone uguale
+        // (verifica 2026-10-09: 11 archi cosi' sopravvivevano al metro della lunghezza).
+        {
+            const double min_arc = 1.5 * scale_(double(proto.width));
+            // min/max a mano: BoundingBox(p, p) nasce NON definito e il primo merge() scarta p (un arco di un solo
+            // segmento dritto misurava 0 e veniva agganciato anche lungo 15 mm - verifica 2026-10-09)
+            auto small_arc = [&poly, min_arc](size_t i_from, size_t i_to) {
+                Point lo = poly.points[i_from], hi = lo;
+                for (size_t i = i_from + 1; i <= i_to; ++ i) {
+                    lo = lo.cwiseMin(poly.points[i]);
+                    hi = hi.cwiseMax(poly.points[i]);
+                    if (double(std::max(hi.x() - lo.x(), hi.y() - lo.y())) >= min_arc)
+                        return false;
+                }
+                return true;
+            };
+            size_t anchor = 0;
+            for (Contact &c : contacts) {
+                if (small_arc(anchor, c.idx))
+                    c.idx = anchor;
+                else
+                    anchor = c.idx;
+            }
+            if (anchor != 0 && small_arc(anchor, poly.size() - 1))
+                for (Contact &c : contacts)
+                    if (c.idx == anchor)
+                        c.idx = poly.size() - 1;
+        }
         // Walk the loop as arcs, suspending at each contact; the final arc carries the seam gap.
         auto emit_arc = [&](size_t i_from, size_t i_to, bool clip_tail) {
             if (i_to <= i_from)
                 return;
-            ExtrusionPath arc(proto.role(), proto.mm3_per_mm, proto.width, proto.height);
-            arc.polyline.points.assign(poly.points.begin() + i_from, poly.points.begin() + i_to + 1);
-            if (clip_tail && m_enable_loop_clipping) {
+            // Ginger (2026-10-01): il tratto fra due sospensioni, con le sue larghezze per segmento.
+            const ExtrusionPath &arc_src = open_path != nullptr ? open_oriented : lp.paths.front();
+            ExtrusionPath arc = arc_src.sub_path(i_from, i_to);
+            if (clip_tail && open_path == nullptr && m_enable_loop_clipping) {
                 const double seam_gap = scale_(m_config.seam_gap.get_abs_value(EXTRUDER_CONFIG(nozzle_diameter)));
                 if (arc.polyline.length() > 2. * seam_gap)
-                    arc.polyline.clip_end(seam_gap);
+                    arc.clip_end(seam_gap);
             }
             if (arc.polyline.size() >= 2)
                 gcode += this->extrude_path(arc, extrusion_name);
@@ -5654,12 +7586,46 @@ std::string GCode::extrude_infill_routed(const ExtrusionEntitiesPtr &extrusions,
             if (c.unit->done)
                 continue; // consumed by an earlier cluster
             if (c.idx > seg_start)
-                emit_arc(seg_start, c.idx, false);
+                emit_arc(seg_start, c.idx, c.idx == poly.size() - 1); // all'ultimo vertice l'arco chiude l'anello: porta la cucitura
             seg_start = c.idx; // the loop resumes right where it was suspended
-            emit_unit(*c.unit);
-            route_cluster(touch);
+            emit_suspended(*c.unit, nearer_from_end(*c.unit), depth + 1);
+            const Point anchor_pt = poly.points[c.idx];
+            route_cluster(touch, depth + 1, &anchor_pt);
         }
         emit_arc(seg_start, poly.size() - 1, true);
+    };
+    size_t ti = 0;
+    for (;;) {
+        while (ti < tour.size() && tour[ti].u->done)
+            ++ ti;
+        const Point cur = this->last_pos();
+        // Corte (non maggiori): greedy come prima, ma solo se piu' vicine della prossima maggiore
+        // del tour.
+        Unit  *sh = nullptr;
+        double ds = std::numeric_limits<double>::max();
+        for (size_t i = 0; i < units.size(); ++ i)
+            if (! units[i].done && ! in_tour[i]) {
+                const double d = entry_cost(units[i], cur);
+                if (d < ds && ! absorb_reach[i] && assigned[i] < 0) { ds = d; sh = &units[i]; }
+            }
+        double dm = std::numeric_limits<double>::max();
+        if (ti < tour.size()) { Point e; dm = stop_cost(tour[ti], cur, e); }
+        if (sh == nullptr && ti >= tour.size()) {
+            // Restano solo corte assorbibili da nessuno (maggiori finite): greedy.
+            for (size_t i = 0; i < units.size(); ++ i)
+                if (! units[i].done) {
+                    const double d = entry_cost(units[i], cur);
+                    if (d < ds) { ds = d; sh = &units[i]; }
+                }
+            if (sh == nullptr)
+                break;
+        }
+        if (sh != nullptr && ds < dm) {
+            emit_unit(*sh);
+            continue;
+        }
+        const Stop stop = tour[ti ++];
+        emit_suspended(*stop.u, stop.rev, 0);
     }
     return gcode;
 }
@@ -5682,7 +7648,7 @@ std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectBy
                 // Ginger Parameter Sweep: keep swept region-level keys (wipe_speed) active.
                 if (! m_sweep_gcode_overrides.keys().empty())
                     m_config.apply(m_sweep_gcode_overrides);
-                if (m_config.single_path_mode && ! ironing) {
+                if (m_config.route_infill && ! ironing) {
                     // Ginger single-path: spatial routing with loop suspension replaces the
                     // per-collection chaining (which printed feature-grouped blocks and then
                     // travelled back across the island for pockets the sparse loop had touched).
@@ -5692,6 +7658,17 @@ std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectBy
                 chain_and_reorder_extrusion_entities(extrusions, &m_last_pos);
                 for (const ExtrusionEntity *fill : extrusions) {
                     auto *eec = dynamic_cast<const ExtrusionEntityCollection*>(fill);
+                    // Ginger surface_start_at_wall: a round spiral surface is turned so that it starts
+                    // where the wall ended (see SpiralTurn).
+                    std::unique_ptr<ExtrusionEntityCollection> spiral_turned;
+                    if (eec != nullptr && is_spiral_surface(*eec, m_config)) {
+                        const SpiralTurn turn(*eec, region.perimeters);
+                        const double     angle = turn.angle_to(eec->entities.front()->first_point(), m_last_pos);
+                        if (turn.valid(angle)) {
+                            spiral_turned = turn.turned(*eec, angle);
+                            eec           = spiral_turned.get();
+                        }
+                    }
                     if (eec) {
                         for (ExtrusionEntity *ee : eec->chained_path_from(m_last_pos).entities)
                             gcode += this->extrude_entity(*ee, extrusion_name);
@@ -5705,6 +7682,7 @@ std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectBy
 
 std::string GCode::extrude_support(const ExtrusionEntityCollection &support_fills, const ExtrusionRole support_extrusion_role)
 {
+    GCodeSPProfile::Scope sp_prof_scope(GCodeSPProfile::phSupport);
     static constexpr const char *support_label            = "support material";
     static constexpr const char *support_interface_label  = "support material interface";
     static constexpr const char* support_transition_label = "support transition";
@@ -5756,6 +7734,61 @@ std::string GCode::extrude_support(const ExtrusionEntityCollection &support_fill
                 throw Slic3r::InvalidArgument("Unknown extrusion type");
             }
         }
+    }
+    return gcode;
+}
+
+// Ginger: stampa una lista di entita' di support (catena greedy da `from` se dato), con ruolo e
+// velocita' del support (decisi da _extrude sul ruolo dell'entita').
+std::string GCode::extrude_support_entities(const ExtrusionEntitiesPtr &ents_in, const Point *from)
+{
+    std::string gcode;
+    ExtrusionEntitiesPtr ents(ents_in);
+    Point start = from != nullptr ? *from : this->last_pos();
+    chain_and_reorder_extrusion_entities(ents, &start);
+    // Un path di support che e' un anello aperto solo dal clip (capi entro mezzo cordone) si riapre
+    // nel vertice piu' vicino alla testa, con lo stesso spazio di chiusura. Serve al ramo di tree a
+    // doppia parete (collezione no_sort: parete interna con l'aggancio, poi l'anello esterno): Orca
+    // apre l'anello esterno sul primo vertice del contorno, in un punto qualsiasi del cerchio, e il
+    // salto dalla fine della parete interna era di circa un diametro invece di un cordone.
+    auto reopened = [this](const ExtrusionPath &p) -> std::unique_ptr<ExtrusionPath> {
+        const Points &pts = p.polyline.points;
+        if (pts.size() < 4 || ! p.widths.empty())
+            return nullptr;
+        const double gap = (pts.front() - pts.back()).cast<double>().norm();
+        if (gap > 0.5 * scale_(double(p.width)))
+            return nullptr;
+        const Point cur  = this->last_pos();
+        int         best = 0;
+        double      bd   = std::numeric_limits<double>::max();
+        for (int k = 0; k < int(pts.size()); ++ k)
+            if (const double d = (pts[k] - cur).cast<double>().squaredNorm(); d < bd) { bd = d; best = k; }
+        if (best == 0 || best == int(pts.size()) - 1)
+            return nullptr;
+        auto out      = std::make_unique<ExtrusionPath>(p);
+        out->polyline = Polygon(pts).split_at_index(best);
+        out->polyline.clip_end(gap);
+        return out;
+    };
+    for (const ExtrusionEntity *ee : ents) {
+        const auto *coll = dynamic_cast<const ExtrusionEntityCollection *>(ee);
+        if (coll != nullptr && coll->no_sort) {
+            // ordine salvato, come lo ha costruito il generatore del support
+            for (const ExtrusionEntity *ch : coll->entities) {
+                if (ch->role() == erIroning)
+                    continue; // l'ironing del support si stampa a fine layer
+                if (const auto *cc = dynamic_cast<const ExtrusionEntityCollection *>(ch))
+                    gcode += this->extrude_support(*cc, m_sp_support_role);
+                else if (const auto *p = dynamic_cast<const ExtrusionPath *>(ch); p != nullptr && ! p->is_force_no_extrusion()) {
+                    const std::unique_ptr<ExtrusionPath> r = reopened(*p);
+                    gcode += this->extrude_entity(r ? *r : *p, "support material", -1.);
+                } else
+                    gcode += this->extrude_entity(*ch, "support material", -1.);
+            }
+        } else if (coll != nullptr)
+            gcode += this->extrude_support(*coll, m_sp_support_role);
+        else
+            gcode += this->extrude_entity(*ee, "support material", -1.);
     }
     return gcode;
 }
@@ -5849,18 +7882,6 @@ bool GCode::_needSAFC(const ExtrusionPath &path)
 std::string GCode::_extrude(const ExtrusionPath &path, std::string description, double speed)
 {
     std::string gcode;
-    
-    // Pellet ERS: Mark start of continuous polyline extrusion
-    // Calculate travel distance from last position to this path's start
-    static unsigned int polyline_id = 0;
-    if (m_config.pellet_ers_mode.value) {
-        double travel_dist = 0.0;
-        if (m_last_pos_defined) {
-            travel_dist = unscale<double>((m_last_pos - path.first_point()).cast<double>().norm());
-        }
-        gcode += std::string(";POLYLINE_START id=") + std::to_string(polyline_id++) + 
-                 " travel_mm=" + std::to_string(travel_dist) + "\n";
-    }
 
     if (is_bridge(path.role()))
         description += " (bridge)";
@@ -5976,6 +7997,38 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
     // m_writer.extruder()->e_per_mm3() below is (filament flow ratio / cross-sectional area)
     double e_per_mm = m_writer.extruder()->e_per_mm3() * _mm3_per_mm;
     e_per_mm /= filament_flow_ratio;
+    // Ginger (2026-10-01): cordone Arachne in UN path con larghezza per segmento (ExtrusionPath::widths).
+    // e_per_mm resta quello NOMINALE; ogni segmento lo scala con il suo mm3/mm (vw_factor). La velocita' e'
+    // una sola per tutto il cordone, ma il limite di portata del filamento si calcola sul segmento piu'
+    // largo, altrimenti nei tratti larghi la portata lo supererebbe. Per l'anteprima ;WIDTH ai cambi.
+    const bool   vw_path = path.has_variable_width() && path.mm3_per_mm > 0.;
+    // Rete di sicurezza: larghezze presenti ma disallineate dai vertici = qualcuno ha modificato la
+    // polilinea senza portarsele dietro. Il cordone esce alla larghezza nominale (mai fuori dal cordone),
+    // ma va segnalato: e' il bug che questa struttura deve evitare. GINGER_VW_DEBUG=1: una riga per caso.
+    if (! path.widths.empty() && ! path.has_variable_width()) {
+        static std::atomic<int> vw_broken { 0 };
+        if (vw_broken ++ < 3)
+            BOOST_LOG_TRIVIAL(warning) << "Variable-width path with " << path.widths.size() << " widths for "
+                                       << path.polyline.points.size() << " points (" << description << "): printed at nominal width";
+        if (::getenv("GINGER_VW_DEBUG") != nullptr)
+            std::fprintf(stderr, "[VWBROKEN] z=%.2f %s widths=%zu punti=%zu\n", m_layer ? m_layer->print_z : -1.,
+                         description.c_str(), path.widths.size(), path.polyline.points.size());
+    }
+    auto vw_factor = [&path, vw_path](size_t seg) -> double {
+        return vw_path ? path.segment_mm3_per_mm(seg) / path.mm3_per_mm : 1.;
+    };
+    const double _mm3_per_mm_cap = vw_path ? _mm3_per_mm * (path.max_mm3_per_mm() / path.mm3_per_mm) : _mm3_per_mm;
+    auto vw_width_tag = [this, &path, vw_path](size_t seg) -> std::string {
+        if (! vw_path)
+            return std::string();
+        const float w = path.segment_width(seg);
+        if (std::abs(w - m_last_width) <= 0.001f)
+            return std::string();
+        m_last_width = w;
+        char tag[64];
+        sprintf(tag, ";%s%g\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Width).c_str(), w);
+        return std::string(tag);
+    };
 
 
 
@@ -6020,7 +8073,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
     }
     //BBS: if not set the speed, then use the filament_max_volumetric_speed directly
     if (speed == 0)
-        speed = EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm;
+        speed = EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm_cap;
     if (this->on_first_layer()) {
         //BBS: for solid infill of initial layer, speed can be higher as long as
         //wall lines have be attached
@@ -6060,7 +8113,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
     //}
     if (EXTRUDER_CONFIG(filament_max_volumetric_speed) > 0) {
         // cap speed with max_volumetric_speed anyway (even if user is not using autospeed)
-        speed = std::min(speed, EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm);
+        speed = std::min(speed, EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm_cap);
     }
     // ORCA: resonance‑avoidance on short external perimeters
 {
@@ -6077,7 +8130,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
         if (EXTRUDER_CONFIG(filament_max_volumetric_speed) > 0) {
             speed = std::min(
                 speed,
-                EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm
+                EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm_cap
             );
         }
 
@@ -6100,16 +8153,18 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             bool is_external = is_external_perimeter(path.role());
             double ref_speed   = is_external ? m_config.get_abs_value("outer_wall_speed") : m_config.get_abs_value("inner_wall_speed");
             if (ref_speed == 0)
-                ref_speed = EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm;
+                ref_speed = EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm_cap;
 
             if (EXTRUDER_CONFIG(filament_max_volumetric_speed) > 0) {
-                ref_speed = std::min(ref_speed, EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm);
+                ref_speed = std::min(ref_speed, EXTRUDER_CONFIG(filament_max_volumetric_speed) / _mm3_per_mm_cap);
             }
             if (sloped) {
                 ref_speed = std::min(ref_speed, m_config.scarf_joint_speed.get_abs_value(ref_speed));
             }
             
             ConfigOptionPercents         overhang_overlap_levels({90, 75, 50, 25, 13, 0});
+            // Ginger: walls measured against what the layer below printed, bridges against its outline
+            const bool use_wall_support = is_perimeter(path.role()) && m_config.overhang_measured_on.value != omoOutline;
 
             if (m_config.slowdown_for_curled_perimeters){
                 ConfigOptionFloatsOrPercents dynamic_overhang_speeds(
@@ -6131,7 +8186,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                          FloatOrPercent{m_config.get_abs_value("overhang_4_4_speed", ref_speed) * 100 / ref_speed, true}});
 
                 new_points = m_extrusion_quality_estimator.estimate_extrusion_quality(path, overhang_overlap_levels, dynamic_overhang_speeds,
-                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters);
+                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters, use_wall_support);
         	}else{
                 ConfigOptionFloatsOrPercents dynamic_overhang_speeds(
                                                                      {FloatOrPercent{100, true},
@@ -6150,7 +8205,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                      FloatOrPercent{m_config.get_abs_value("bridge_speed") * 100 / ref_speed, true}});
 
                 new_points = m_extrusion_quality_estimator.estimate_extrusion_quality(path, overhang_overlap_levels, dynamic_overhang_speeds,
-                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters);
+                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters, use_wall_support);
             }
             variable_speed = std::any_of(new_points.begin(), new_points.end(),
                                          [speed](const ProcessedPoint &p) { return fabs(double(p.speed) - speed) > 1; }); // Ignore small speed variations (under 1mm/sec)
@@ -6215,8 +8270,8 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
         gcode += buf;
     }
 
-    if (last_was_wipe_tower || m_last_width != path.width) {
-        m_last_width = path.width;
+    if (const float w0 = vw_path ? path.widths.front() : path.width; last_was_wipe_tower || m_last_width != w0) {
+        m_last_width = w0;
         sprintf(buf, ";%s%g\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Width).c_str(), m_last_width);
         gcode += buf;
     }
@@ -6420,13 +8475,16 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             if (!m_config.enable_arc_fitting || path.polyline.fitting_result.empty() || m_config.spiral_mode || sloped != nullptr) {
                 double path_length = 0.;
                 double total_length = sloped == nullptr ? 0. : path.polyline.length() * SCALING_FACTOR;
+                size_t vw_seg = size_t(-1);
                 for (const Line& line : path.polyline.lines()) {
+                    ++ vw_seg; // indice del segmento, anche per quelli troppo corti che si saltano
                     std::string tempDescription = description;
                     const double line_length = line.length() * SCALING_FACTOR;
                     if (line_length < EPSILON)
                         continue;
                     path_length += line_length;
-                    auto dE = e_per_mm * line_length;
+                    auto dE = e_per_mm * line_length * vw_factor(vw_seg);
+                    gcode += vw_width_tag(vw_seg);
                     if (_needSAFC(path)) {
                         auto oldE = dE;
                         dE = m_small_area_infill_flow_compensator->modify_flow(line_length, dE, path.role());
@@ -6538,10 +8596,26 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             pre_fan_enabled = true;
 
         double path_length = 0.;
+        // Ginger: per il cordone a larghezza variabile, segmento originale di ogni tratto ricampionato.
+        std::vector<double> vw_cum;
+        size_t              vw_j = 0;
+        double              vw_s = 0.;
+        if (vw_path) {
+            vw_cum.assign(path.polyline.points.size(), 0.);
+            for (size_t k = 1; k < path.polyline.points.size(); ++ k)
+                vw_cum[k] = vw_cum[k - 1] + (path.polyline.points[k] - path.polyline.points[k - 1]).cast<double>().norm();
+        }
         for (size_t i = 1; i < new_points.size(); i++) {
             std::string tempDescription = description;
             const ProcessedPoint &processed_point = new_points[i];
             const ProcessedPoint &pre_processed_point = new_points[i-1];
+            if (vw_path) {
+                const double l   = (processed_point.p - pre_processed_point.p).cast<double>().norm();
+                const double mid = vw_s + 0.5 * l;
+                while (vw_j + 2 < vw_cum.size() && vw_cum[vw_j + 1] < mid)
+                    ++ vw_j;
+                vw_s += l;
+            }
             Vec2d p = this->point_to_gcode_quantized(processed_point.p);
             if (m_enable_cooling_markers) {
                 if (enable_overhang_bridge_fan) {
@@ -6615,7 +8689,8 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                 gcode += m_writer.set_speed(F, "", comment);
                 last_set_speed = F;
             }
-            auto dE = e_per_mm * line_length;
+            auto dE = e_per_mm * line_length * vw_factor(vw_j);
+            gcode += vw_width_tag(vw_j);
             if (_needSAFC(path)) {
                 auto oldE = dE;
                 dE = m_small_area_infill_flow_compensator->modify_flow(line_length, dE, path.role());
@@ -6646,11 +8721,6 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
       m_last_notgapfill_extrusion_role = path.role();
     }
 
-    // Pellet ERS: Mark end of continuous polyline extrusion
-    if (m_config.pellet_ers_mode.value) {
-        gcode += ";POLYLINE_END\n";
-    }
-    
     this->set_last_pos(path.last_point());
     return gcode;
 }
@@ -6871,6 +8941,23 @@ LiftType GCode::to_lift_type(ZHopType z_hop_types) {
 
 bool GCode::needs_retraction(const Polyline &travel, ExtrusionRole role, LiftType& lift_type)
 {
+    // Pellet screw law (Ginger): every travel the stage counts as a STOP (>= stop_travel_mm) "retracts" (retraction 0: only
+    // the lift) with a NORMAL lift - no minimum-travel / infill / support-island skip, no slope or spiral lift. After the
+    // law's END and exit the head must leave vertically: a missing or lazy lift drags the strand that does not cut and
+    // carries the bead away (stampa A sA1, 2026-10-18). Shorter travels stay inside the run, as the stage sees them.
+    if (PelletScrewLaw::enabled(m_config)) {
+        lift_type = LiftType::NormalLift;
+        // 0.01 mm margin: the stage measures the travel on the G-code coordinates rounded to 3 decimals, so a travel the
+        // slicer sees as 2.9999 mm can be 3.000 there (flange V13 2026-11-13: "stop by a travel at layer height (no Z
+        // lift)"). Lifting a little earlier is safe: a Z move is a stop for the stage anyway (with stop_travel_counts_z
+        // the lift adds z_hop to the gap the stage measures, so it is one there too).
+        // stop_travel_counts_z: the layer change Z goes with the first travel of the layer (travel_to_xyz) and the stage
+        // adds it to the gap, so it is added here too.
+        double travel_len = travel.length();
+        if (PelletScrewLaw::active_stop_travel_counts_z() && m_need_change_layer_lift_z)
+            travel_len += scale_(m_last_height);
+        return travel_len >= scale_(PelletScrewLaw::active_stop_travel_mm() - 0.01);
+    }
     if (travel.length() < scale_(EXTRUDER_CONFIG(retraction_minimum_travel))) {
         // skip retraction if the move is shorter than the configured threshold
         return false;
@@ -6959,22 +9046,10 @@ bool GCode::needs_retraction(const Polyline &travel, ExtrusionRole role, LiftTyp
         return true;
     }
 
-    if (role == erSupportMaterial || role == erSupportTransition) {
-        const SupportLayer* support_layer = dynamic_cast<const SupportLayer*>(m_layer);
-        //FIXME support_layer->support_islands.contains should use some search structure!
-        if (support_layer != NULL)
-            // skip retraction if this is a travel move inside a support material island
-            //FIXME not retracting over a long path may cause oozing, which in turn may result in missing material
-            // at the end of the extrusion path!
-            for (const ExPolygon& support_island : support_layer->support_islands)
-                if (support_island.contains(travel))
-                    return false;
-        //reduce the retractions in lightning infills for tree support
-        if (support_layer != NULL && support_layer->support_type==stInnerTree)
-            for (auto &area : support_layer->base_areas)
-                if (area.contains(travel))
-                    return false;
-    }
+    // Ginger ("deve fare la retrazione se no cola in giro"): col pellet il supporto RETRAE come tutto il
+    // resto (regola generale, retraction_minimum_travel). Upstream saltava la retrazione per i travel dentro un'isola di
+    // support e dentro le aree base dei tree interni (con una nota upstream sull'oozing): tolto. Sul percorso rimandato di
+    // Minimum travels non scattava comunque.
     //BBS: need retract when long moving to print perimeter to avoid dropping of material
     if (!is_perimeter(role) && m_config.reduce_infill_retraction && m_layer != nullptr &&
         m_config.sparse_infill_density.value > 0 && m_retract_when_crossing_perimeters.travel_inside_internal_regions(*m_layer, travel))
@@ -7021,7 +9096,9 @@ std::string GCode::retract(bool toolchange, bool is_last_retraction, LiftType li
 
     bool needs_lift = toolchange
         || m_writer.extruder()->retraction_length() > 0
-        || m_config.use_firmware_retraction;
+        || m_config.use_firmware_retraction
+        // Pellet screw law (Ginger), MVP stage: Z lift at every stop even with retraction 0.
+        || PelletScrewLaw::enabled(m_config);
 
     bool last_fill_extrusion_role_top_infill = (this->m_last_notgapfill_extrusion_role == ExtrusionRole::erTopSolidInfill || this->m_last_notgapfill_extrusion_role == ExtrusionRole::erIroning);
 
@@ -7040,6 +9117,10 @@ std::string GCode::retract(bool toolchange, bool is_last_retraction, LiftType li
     else {
         can_lift = false;
     }
+
+    // Pellet screw law (Ginger): lift at every stop whatever retract_lift_enforce says
+    if (PelletScrewLaw::enabled(m_config))
+        can_lift = true;
 
     if (needs_lift && can_lift) {
         gcode += m_writer.lift(lift_type, m_spiral_vase != nullptr);

@@ -66,6 +66,24 @@ struct FillParams
     // equal-cost contour phases prefer the one covering the most wall (set by lightning, whose
     // demand-driven trees would otherwise drop the lining on low-demand layers).
     bool        sparse_wall_lining     { false };
+    // Ginger continuous_path_infill_ring_always: the lining is a SECOND WALL, so it has to be on every
+    // layer or the inner surface bands where it is missing. The tie-break above cannot deliver that
+    // on its own - a demand-driven tree leaves whole bands of layers with no fill line at all
+    // (stool: 366 layers of 527), and with nothing to connect the connector emits nothing. There
+    // the ring is laid down on its own, along the same boundary the lining would have walked.
+    bool        ring_always            { false };
+    // Ginger single-path: ISTERESI FRA LAYER. La copertura del contorno e'
+    // una delle due meta' complementari e il costo fra le due e' quasi pari: basta che il reticolo
+    // perda una corda dall'altra parte del pezzo perche' la meta' piu' economica si ribalti, e il
+    // cordolo salti da un muro all'altro dell'appendice - il layer sopra ci stampa sul vuoto.
+    // Nessun criterio geometrico locale puo' evitarlo (provati ancora di parita' e lato fisso: la
+    // fase si propaga lungo tutto l'anello), quindi serve sapere cosa ha coperto il layer sotto.
+    // Qui ci sono le sue polilinee di sparse; il solver preferisce, a pari costo, la selezione che
+    // le ricalca. Popolato solo con connect_infill, che per questo riempie i layer in fila.
+    const Polylines *prev_cover     { nullptr };
+    // Ginger surface_start_at_wall: a concentric / spiral solid surface is emitted outside-in in a fixed
+    // order (gap fill included), so it starts at the wall instead of at the island centre.
+    bool        start_at_wall          { false };
 
     // Length of an infill anchor along the perimeter.
     // 1000mm is roughly the maximum length line that fits into a 32bit coord_t.
@@ -238,6 +256,11 @@ public:
 
     // Non-static: needs this->z for the single-path debug prints.
     void chain_or_connect_infill(Polylines &&infill_ordered, const ExPolygon &boundary, Polylines &polylines_out, const double spacing, const FillParams &params);
+    // Ginger single-path: drops the tiny isolated pieces (extent < 1.5 line widths in both axes) appended to
+    // polylines_out from index `from` on. One rule for every way a connected sparse fill can end (connector
+    // output, "always ring" contour of a pocket with no tree). Line width = params.flow, or `spacing` (unscaled)
+    // where the caller has no flow (sparse lines for the internal-bridge anchoring).
+    static void drop_stray_fragments(Polylines &polylines_out, size_t from, const FillParams &params, double spacing);
 
     static void connect_base_support(Polylines &&infill_ordered, const std::vector<const Polygon*> &boundary_src, const BoundingBox &bbox, Polylines &polylines_out, const double spacing, const FillParams &params);
     static void connect_base_support(Polylines &&infill_ordered, const Polygons &boundary_src, const BoundingBox &bbox, Polylines &polylines_out, const double spacing, const FillParams &params);
@@ -251,7 +274,13 @@ public:
    // the physical rule instead of any length policy: they must lie inside the island and must not
    // retrace an already extruded line (gap_blocked-style coincidence test); `stagger` must then be
    // the extrusion line width.
-   void single_path_splice_loops(Polylines &loops, double max_link_distance, double stagger, const Polygons *island = nullptr);
+   // barrier_only: the island serves only as a barrier (containment of every link: no link across a
+   // wall), without the 3-stagger cap on merges, the gorge attach pattern or the no-retrace scan
+   // (lightning pockets: the rings ARE the material, links between adjacent rings are short).
+   void single_path_splice_loops(Polylines &loops, double max_link_distance, double stagger, const Polygons *island = nullptr, bool barrier_only = false);
+   // Z tag for the single-path debug traces ([SPQPICK], [SPDECIDE]...) when the connector is
+   // invoked through the static connect_infill() (trapezoidal multiline path).
+   void single_path_debug_set_z(double z);
 } // namespace Slic3r
 
 #endif // slic3r_FillBase_hpp_

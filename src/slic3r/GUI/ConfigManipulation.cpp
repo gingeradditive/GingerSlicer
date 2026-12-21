@@ -537,20 +537,20 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
 
     auto gcflavor = preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor")->value;
 
-    bool have_volumetric_extrusion_rate_slope = config->option<ConfigOptionFloat>("max_volumetric_extrusion_rate_slope")->value > 0;
+    // Ginger: with the pellet screw law on (filament), the settings it takes over are greyed (PelletScrewLaw::takeover)
+    const ConfigOptionBools *screw_law_opt = preset_bundle->filaments.get_edited_preset().config.option<ConfigOptionBools>("screw_law_enable");
+    const bool screw_law = screw_law_opt != nullptr && !screw_law_opt->values.empty() && screw_law_opt->get_at(0);
+    for (auto el : { "max_volumetric_extrusion_rate_slope", "wipe_on_loops", "wipe_before_external_loop", "ironing_type" })
+        toggle_field(el, !screw_law);
+
+    bool have_volumetric_extrusion_rate_slope = !screw_law && config->option<ConfigOptionFloat>("max_volumetric_extrusion_rate_slope")->value > 0;
     float have_volumetric_extrusion_rate_slope_segment_length = config->option<ConfigOptionFloat>("max_volumetric_extrusion_rate_slope_segment_length")->value;
     toggle_field("enable_arc_fitting", !have_volumetric_extrusion_rate_slope);
-    toggle_line("max_volumetric_extrusion_rate_slope_segment_length", have_volumetric_extrusion_rate_slope);
-    toggle_line("extrusion_rate_smoothing_external_perimeter_only", have_volumetric_extrusion_rate_slope);
-    toggle_line("pellet_ers_mode", have_volumetric_extrusion_rate_slope);
-    bool have_pellet_ers_mode = have_volumetric_extrusion_rate_slope && config->opt_bool("pellet_ers_mode");
-    toggle_line("pellet_ers_travel_threshold_mm", have_pellet_ers_mode);
-    toggle_line("pellet_ers_ramp_profile", have_pellet_ers_mode);
-    toggle_line("pellet_ers_deceleration_slope", have_pellet_ers_mode);
-    toggle_line("pellet_ers_min_rate", have_pellet_ers_mode);
-    toggle_line("pellet_ers_pressure_tau", have_pellet_ers_mode);
-    toggle_line("pellet_ers_rampup_flow", have_pellet_ers_mode);
-    toggle_line("pellet_ers_rampdown_flow", have_pellet_ers_mode);
+    // Ginger: with the law, its Flow change slope (filament) runs the smoothing with these two settings
+    const ConfigOptionFloats *law_slope_opt = preset_bundle->filaments.get_edited_preset().config.option<ConfigOptionFloats>("screw_law_flow_slope");
+    const bool law_slope = screw_law && law_slope_opt != nullptr && !law_slope_opt->values.empty() && law_slope_opt->get_at(0) > 0;
+    toggle_line("max_volumetric_extrusion_rate_slope_segment_length", have_volumetric_extrusion_rate_slope || law_slope);
+    toggle_line("extrusion_rate_smoothing_external_perimeter_only", have_volumetric_extrusion_rate_slope || law_slope);
     if(have_volumetric_extrusion_rate_slope) config->set_key_value("enable_arc_fitting", new ConfigOptionBool(false));
     if(have_volumetric_extrusion_rate_slope_segment_length < 0.5) {
         DynamicPrintConfig new_conf = *config;
@@ -582,13 +582,29 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     bool          have_multiline_infill_pattern = pattern == ipGyroid || pattern == ipGrid || pattern == ipRectilinear || pattern == ipTpmsD || pattern == ipTpmsFK || pattern == ipCrossHatch || pattern == ipHoneycomb || pattern == ipLateralLattice || pattern == ipLateralHoneycomb || pattern == ipConcentric ||
                                                   pattern == ipCubic || pattern == ipStars || pattern == ipAlignedRectilinear || pattern == ipLightning || pattern == ip3DHoneycomb || pattern == ipAdaptiveCubic || pattern == ipSupportCubic|| pattern == ipTriangles || pattern == ipQuarterCubic|| pattern == ipArchimedeanChords || pattern == ipHilbertCurve || pattern == ipOctagramSpiral;
     // If there is infill, enable/disable fill_multiline according to whether the pattern supports multiline infill.
-    // NOTE: single_path_mode is intentionally NOT gated here. It now lives in Others > Special mode and is a
-    // print-wide travel/seam mode (it also drives the inner-wall and inter-island seam in GCode.cpp), so it stays
-    // available even at 0% infill and for any pattern. The infill-CONNECT part only applies to line-based patterns
-    // (gated in Fill.cpp by sparse_infill_pattern); the wall / inter-island seam part applies regardless.
-    // Its sub-options (rib connectors between wall loops) only make sense with single_path_mode on.
-    toggle_field("single_path_wall_ribs", config->opt_bool("single_path_mode"));
-    toggle_field("single_path_wall_rib_max_length", config->opt_bool("single_path_mode") && config->opt_bool("single_path_wall_ribs"));
+    // Ginger: "Connect infill" si spegne sui pattern che il connettore non sa unire. La lista e'
+    // quella di PrintConfig, la stessa che usa Fill.cpp: quando ne aggiungiamo uno il campo si
+    // riaccende da solo e non c'e' un secondo elenco da ricordarsi di aggiornare.
+    // 2026-09-28: anche fill_multiline - il lightning si connette solo a 2 linee.
+    const bool connect_ok = infill_pattern_can_connect(config->opt_enum<InfillPattern>("sparse_infill_pattern"),
+                                                       config->opt_int("fill_multiline"));
+    toggle_field("connect_infill", connect_ok);
+    // Ginger (2026-09-26): i rib sono indipendenti dal modo - uniscono le pareti in un percorso, come
+    // connect_infill fa col riempimento. Restano figli loro il tetto sulla lunghezza e la seam nel rib.
+    const bool ribs_on = config->opt_bool("wall_ribs");
+    toggle_field("wall_rib_max_length", ribs_on);
+    toggle_field("wall_rib_seam", ribs_on);
+    // Ginger continuous_path_infill_as_wall: the fusion needs the Lightning tree and exactly one wall loop
+    // (the gorge is one spacing wide - a second concentric loop has nowhere to go). Outside those
+    // conditions it silently falls back to the normal infill rings, so the field is greyed out to say so.
+    // 2026-09-28: senza connect_infill - la fusione non connette, toglie il riempimento (vedi PrintObject).
+    const bool fusion_possible = config->option<ConfigOptionEnum<InfillPattern>>("sparse_infill_pattern")->value == ipLightning &&
+                                 config->opt_int("wall_loops") == 1;
+    toggle_field("continuous_path_infill_as_wall", fusion_possible);
+    // With the fusion active the ring IS the wall: always there, nothing left to choose.
+    toggle_field("continuous_path_infill_ring_always",
+                 connect_ok && config->opt_bool("connect_infill") &&
+                 ! (fusion_possible && config->opt_bool("continuous_path_infill_as_wall")));
     if (have_infill) {
         toggle_field("fill_multiline", have_multiline_infill_pattern);
         // If the infill pattern does not support multiline fill_multiline is changed to 1.
@@ -630,6 +646,19 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     bool has_solid_infill = has_top_shell || has_bottom_shell;
     toggle_field("top_surface_pattern", has_top_shell);
     toggle_field("bottom_surface_pattern", has_bottom_shell);
+    // Ginger: il solido interno segue la connessione del top, quindi conta anche senza gusci di top.
+    toggle_field("connect_top_surface", has_top_shell || has_bottom_shell);
+    toggle_field("connect_bottom_surface", has_bottom_shell);
+    // anelli pari: solo dove una superficie connessa usa il concentrico
+    {
+        const bool conc_top = config->opt_enum<InfillPattern>("top_surface_pattern") == ipConcentric ||
+                              config->opt_enum<InfillPattern>("internal_solid_infill_pattern") == ipConcentric;
+        const bool conc_bot = config->opt_enum<InfillPattern>("bottom_surface_pattern") == ipConcentric;
+        const bool even_ok  = (conc_top && config->opt_bool("connect_top_surface") && has_solid_infill) ||
+                              (conc_bot && config->opt_bool("connect_bottom_surface") && has_bottom_shell);
+        toggle_field("concentric_even_beads", even_ok);
+    }
+    toggle_field("surface_start_at_wall", has_solid_infill);
     toggle_field("top_surface_density", has_top_shell);
     toggle_field("bottom_surface_density", has_bottom_shell);
 
@@ -650,11 +679,30 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     for (auto el : { "top_surface_line_width", "top_surface_speed" })
         toggle_field(el, has_top_shell);
 
+    // Ginger continuous path (2026-09-08): il solido interno eredita pattern, larghezza, velocita' e
+    // accelerazione dal top (Fill.cpp, promozione del ruolo), cosi' top e solido interno contigui sono
+    // una toppa sola con un solo percorso. I campi del solido interno non contano piu': disabilitati.
+    const bool cp_inherit_solid = config->opt_bool("solid_infill_as_top");
+    for (auto el : { "internal_solid_infill_pattern", "internal_solid_infill_line_width", "internal_solid_infill_speed" })
+        toggle_field(el, ! cp_inherit_solid && (have_infill || has_solid_infill));
+
+    // Ginger: il rilevamento delle zone strette lo fa split_solid_surface, che esce subito su qualunque
+    // pattern non sia della famiglia rettilinea (Fill.cpp). Col concentrico l'opzione e' morta - e con
+    // Internal solid as top surface il pattern del solido lo eredita dal top, che nei profili Ginger E' concentrico.
+    // Restava accesa promettendo una funzione inesistente: si spegne quando non puo' scattare.
+    const InfillPattern effective_solid_pattern = cp_inherit_solid
+        ? config->opt_enum<InfillPattern>("top_surface_pattern")
+        : config->opt_enum<InfillPattern>("internal_solid_infill_pattern");
+    toggle_field("detect_narrow_internal_solid_infill",
+                 effective_solid_pattern == ipRectilinear   || effective_solid_pattern == ipMonotonic ||
+                 effective_solid_pattern == ipMonotonicLine || effective_solid_pattern == ipAlignedRectilinear);
+
     bool have_default_acceleration = config->opt_float("default_acceleration") > 0;
 
     for (auto el : {"outer_wall_acceleration", "inner_wall_acceleration", "initial_layer_acceleration",
-        "top_surface_acceleration", "travel_acceleration", "bridge_acceleration", "sparse_infill_acceleration", "internal_solid_infill_acceleration"})
+        "top_surface_acceleration", "travel_acceleration", "bridge_acceleration", "sparse_infill_acceleration"})
         toggle_field(el, have_default_acceleration);
+    toggle_field("internal_solid_infill_acceleration", have_default_acceleration && ! cp_inherit_solid);
 
     bool have_default_jerk = config->opt_float("default_jerk") > 0;
 
@@ -671,6 +719,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
 
     bool have_brim = (config->opt_enum<BrimType>("brim_type") != btNoBrim);
     toggle_field("brim_object_gap", have_brim);
+    toggle_field("brim_connect", have_brim);
+    toggle_field("brim_min_length", have_brim);
     bool have_brim_width = (config->opt_enum<BrimType>("brim_type") != btNoBrim) && config->opt_enum<BrimType>("brim_type") != btAutoBrim &&
                            config->opt_enum<BrimType>("brim_type") != btPainted;
     toggle_field("brim_width", have_brim_width);
@@ -757,7 +807,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     for (auto el : { "raft_first_layer_expansion", "raft_first_layer_density"})
         toggle_field(el, have_support_material && !(support_is_normal_tree && !have_raft));
 
-    bool has_ironing = (config->opt_enum<IroningType>("ironing_type") != IroningType::NoIroning);
+    bool has_ironing = !screw_law && (config->opt_enum<IroningType>("ironing_type") != IroningType::NoIroning);
     for (auto el : { "ironing_pattern", "ironing_flow", "ironing_spacing", "ironing_angle", "ironing_inset"})
         toggle_line(el, has_ironing);
     
@@ -817,7 +867,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("max_travel_detour_distance", have_avoid_crossing_perimeters);
 
     bool has_overhang_speed = config->opt_bool("enable_overhang_speed");
-    for (auto el : {"overhang_1_4_speed", "overhang_2_4_speed", "overhang_3_4_speed", "overhang_4_4_speed"})
+    for (auto el : {"overhang_1_4_speed", "overhang_2_4_speed", "overhang_3_4_speed", "overhang_4_4_speed", "overhang_measured_on"})
         toggle_line(el, has_overhang_speed);
 
     toggle_line("slowdown_for_curled_perimeters", has_overhang_speed);
@@ -875,8 +925,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("small_area_infill_flow_compensation_model", have_small_area_infill_flow_compensation);
 
 
-    toggle_field("seam_slope_type", !has_spiral_vase);
-    bool has_seam_slope = !has_spiral_vase && config->opt_enum<SeamScarfType>("seam_slope_type") != SeamScarfType::None;
+    toggle_field("seam_slope_type", !has_spiral_vase && !screw_law);
+    bool has_seam_slope = !has_spiral_vase && !screw_law && config->opt_enum<SeamScarfType>("seam_slope_type") != SeamScarfType::None;
     toggle_line("seam_slope_conditional", has_seam_slope);
     toggle_line("seam_slope_start_height", has_seam_slope);
     toggle_line("seam_slope_entire_loop", has_seam_slope);

@@ -1,3 +1,4 @@
+#include <mutex>
 #include "Exception.hpp"
 #include "Print.hpp"
 #include "AABBTreeLines.hpp"
@@ -19,6 +20,9 @@
 #include "Utils.hpp"
 #include "Fill/FillAdaptive.hpp"
 #include "Fill/FillLightning.hpp"
+#include "Fill/Lightning/Generator.hpp"
+#include "Fill/Lightning/Layer.hpp"
+#include "WallFusion.hpp"
 #include "Format/STL.hpp"
 #include "format.hpp"
 
@@ -32,6 +36,7 @@
 #include <utility>
 
 #include <boost/log/trivial.hpp>
+#include <chrono>
 
 #include <tbb/parallel_for.h>
 #include <tbb/spin_mutex.h>
@@ -73,6 +78,9 @@ using namespace std::literals;
     #include <cassert>
 #endif
 
+#include <atomic>
+namespace Slic3r { namespace FillLightning { extern std::atomic<bool> g_ginger_in_fill_stage; } } // profiling, definita in Fill/FillLightning.cpp
+namespace Slic3r { void single_path_splice_start_object(bool hysteresis); } // Fill/FillBase.cpp
 namespace Slic3r {
 
 // Constructor is called from the main thread, therefore all Model / ModelObject / ModelIntance data are valid.
@@ -293,10 +301,146 @@ void PrintObject::_transform_hole_to_polyholes()
 // 1) Merges typed region slices into stInternal type.
 // 2) Increases an "extra perimeters" counter at region slices where needed.
 // 3) Generates perimeters, gap fills and fill regions (fill regions of type stInternal).
+static void determinism_probe(const PrintObject *po, const char *stage);
+
+// Ginger: lo SPARSE si riprende le zone di solido interno che nessun riempimento puo'
+// stampare. Prima l'area veniva classificata solido, tolta allo sparse, e poi al riempimento il pattern non
+// ci metteva niente: un buco fra lo sparse e il muro, e lo sparse calcolato come se il solido ci fosse.
+// Casi tipici (Bar Stool): la striscia di ancoraggio larga un passo che bridge_over_infill crea sotto il bordo
+// di un ponte interno, e la striscia di guscio verticale larga un cordone lungo un muro inclinato.
+// L'unico che stampa sicuro le strisce strette e' il riempimento "zona stretta" (FillConcentricInternal,
+// sulla regione non arretrata), e ci arriva solo con detect_narrow_internal_solid_infill e un pattern
+// EFFETTIVO della famiglia rettilinea (con solid_infill_as_top il pattern effettivo e' quello del top): in
+// quel caso la zona resta solido. Altrimenti e' "non stampabile" la PARTE di solido (non solo la superficie
+// intera: anche la striscia attaccata a un solido piu' grande) piu' stretta di quanto il pattern regge:
+//  - famiglia rettilinea: linee a passo fisso s su una regione arretrata di s/2 per lato; una striscia
+//    parallela alle linee e piu' stretta di 2s puo' non contenerne nessuna (FillRectilinear: "Not a single
+//    infill line fits"), e il gap fill parte solo se il pattern ha prodotto qualcosa;
+//  - concentrico e gli altri: sotto 1.5s il nucleo arretrato si riduce a un filo che si spezza, e i pezzi
+//    corti di una superficie connessa vengono scartati (scarto delle schegge in Fill::fill_surface_extrusion).
+// 2026-10-03: prima il test era "la superficie intera sparisce arretrando di s/2": la striscia di guscio da
+// 2.8-3.1 mm (passo 2.92) sopravviveva di un filo, passava per stampabile e restava vuota.
+// Solo stInternalSolid: top e bottom sono pelle a vista, non possono diventare sparse.
+static void return_unfillable_solid_to_sparse(PrintObject *po, const char *stage)
+{
+    static const bool dbg = std::getenv("GINGER_SOLID2SPARSE_DEBUG") != nullptr;
+    const bool detect_narrow = po->config().detect_narrow_internal_solid_infill.value;
+    std::atomic<size_t> n_layers { 0 };
+    std::atomic<size_t> n_parts  { 0 };
+    std::atomic<long long> area_mm2_x100 { 0 };
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, po->layers().size()), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t lidx = range.begin(); lidx < range.end(); ++ lidx) {
+            bool layer_touched = false;
+            for (LayerRegion *layerm : po->layers()[lidx]->regions()) {
+                const PrintRegionConfig &rc = layerm->region().config();
+                const InfillPattern pattern = rc.solid_infill_as_top ? rc.top_surface_pattern.value : rc.internal_solid_infill_pattern.value;
+                const bool narrow_fill = detect_narrow &&
+                    (pattern == ipRectilinear || pattern == ipMonotonic || pattern == ipMonotonicLine || pattern == ipAlignedRectilinear);
+                if (narrow_fill)
+                    continue;
+                ExPolygons solid, top;
+                for (const Surface &sf : layerm->fill_surfaces.surfaces)
+                    if (sf.surface_type == stInternalSolid)
+                        solid.emplace_back(sf.expolygon);
+                    else if (sf.surface_type == stTop)
+                        top.emplace_back(sf.expolygon);
+                if (solid.empty())
+                    continue;
+                // Sull'unione: due superfici solide adiacenti si riempiono insieme (group_fills le unisce),
+                // e insieme possono contenere linee che separate non conterrebbero.
+                solid = union_ex(solid);
+                const double spacing = double(layerm->flow(rc.solid_infill_as_top ? frTopSolidInfill : frSolidInfill).scaled_spacing());
+                const bool   rectilinear_family =
+                    pattern == ipRectilinear || pattern == ipMonotonic || pattern == ipMonotonicLine || pattern == ipAlignedRectilinear;
+                // raggio dell'apertura = meta' della larghezza minima stampabile (2s rettilinea, 1.5s gli altri)
+                const double radius = (rectilinear_family ? 1.0 : 0.75) * spacing;
+                // Ginger (2026-10-10, sedile): con solid_infill_as_top il solido e il top dello stesso layer si stampano
+                // INSIEME (stesso ruolo, group_fills li unisce): una striscia di solido attaccata a un top e' stampabile.
+                // L'apertura si fa sull'unione e si restituisce solo il solido stretto anche insieme al top (493 pezzi
+                // del sedile restituiti accanto a un top, 991 mm2 rimasti vuoti). Stesso criterio dell'esenzione di
+                // demote_narrow_solid_infill per il solido che tocca un top.
+                const ExPolygons printable_region = (rc.solid_infill_as_top && ! top.empty()) ? union_ex(solid, top) : solid;
+                ExPolygons unfillable = diff_ex(solid, opening_ex(printable_region, float(radius - SCALED_EPSILON)));
+                // briciole (gli spigoli che l'apertura arrotonda): restano com'erano
+                const double min_area = 0.5 * spacing * spacing;
+                unfillable.erase(std::remove_if(unfillable.begin(), unfillable.end(),
+                                                [min_area](const ExPolygon &e) { return e.area() < min_area; }),
+                                 unfillable.end());
+                if (unfillable.empty())
+                    continue;
+                // Ginger (2026-10-10, sedile): la zona restituita deve FONDERSI con lo sparse accanto. Un pezzo che non
+                // tocca nessuno sparse resterebbe un'isola di sparse piu' stretta di 1.5 passi, che il riempimento
+                // arretra di mezzo passo per lato: niente da stampare (sedile: 125 pezzi isolati, 45 attaccati solo a un
+                // ponte). Quelli restano solido, com'erano.
+                const float touch = float(scale_(0.02));
+                Polygons sparse_orig;
+                for (const Surface &sf : layerm->fill_surfaces.surfaces)
+                    if (sf.surface_type == stInternal)
+                        polygons_append(sparse_orig, to_polygons(sf.expolygon));
+                {
+                    ExPolygons touching;
+                    for (ExPolygon &e : unfillable)
+                        if (! sparse_orig.empty() && ! intersection(offset(e, touch), sparse_orig).empty())
+                            touching.emplace_back(std::move(e));
+                    unfillable = std::move(touching);
+                }
+                if (unfillable.empty())
+                    continue;
+                Surfaces   kept;
+                ExPolygons sparse = unfillable;
+                Polygons   solid_kept;
+                const Surface *sparse_template = nullptr;
+                for (const Surface &sf : layerm->fill_surfaces.surfaces) {
+                    if (sf.surface_type == stInternalSolid) {
+                        for (const ExPolygon &e : diff_ex(sf.expolygon, unfillable)) {
+                            kept.emplace_back(sf, e);
+                            polygons_append(solid_kept, to_polygons(e));
+                        }
+                    } else if (sf.surface_type == stInternal) {
+                        sparse.emplace_back(sf.expolygon);
+                        if (sparse_template == nullptr)
+                            sparse_template = &sf;
+                    } else
+                        kept.emplace_back(sf);
+                }
+                // La zona si fonde con lo sparse accanto: un'area sola fino al muro, niente cucitura. Con una CHIUSURA di
+                // 0.02 mm: i pezzi restituiti toccano lo sparse ma union_ex senza tolleranza li lasciava separati (sedile:
+                // 1358 su 1392, il 77% a meno di 0.01 mm) e ognuno, arretrato di mezzo passo, spariva. Lo sconfinamento
+                // della chiusura sul solido rimasto si toglie.
+                ExPolygons merged = offset2_ex(union_ex(sparse), touch, -touch);
+                if (! solid_kept.empty())
+                    merged = diff_ex(merged, solid_kept);
+                for (const ExPolygon &e : merged) {
+                    if (sparse_template != nullptr)
+                        kept.emplace_back(*sparse_template, e);
+                    else
+                        kept.emplace_back(stInternal, e);
+                }
+                double a = 0.;
+                for (const ExPolygon &e : unfillable)
+                    a += e.area();
+                layerm->fill_surfaces.surfaces = std::move(kept);
+                n_parts += unfillable.size();
+                area_mm2_x100 += (long long)(a * SCALING_FACTOR * SCALING_FACTOR * 100.);
+                layer_touched = true;
+                if (dbg)
+                    std::fprintf(stderr, "[SOLID2SPARSE] %s layer %zu: %zu zone, %.1f mm2 restituite allo sparse\n",
+                                 stage, lidx, unfillable.size(), a * SCALING_FACTOR * SCALING_FACTOR);
+            }
+            if (layer_touched)
+                ++ n_layers;
+        }
+    });
+    if (n_parts > 0)
+        BOOST_LOG_TRIVIAL(info) << "Unfillable internal solid returned to sparse (" << stage << "): " << n_parts.load()
+                                << " parts on " << n_layers.load() << " layers, " << double(area_mm2_x100.load()) / 100. << " mm2";
+}
+
 void PrintObject::make_perimeters()
 {
     // prerequisites
     this->slice();
+    determinism_probe(this, "A after slice");
 
     if (! this->set_started(posPerimeters))
         return;
@@ -397,13 +541,126 @@ void PrintObject::make_perimeters()
     m_print->throw_if_canceled();
     BOOST_LOG_TRIVIAL(debug) << "Generating perimeters in parallel - end";
 
+    determinism_probe(this, "B after perimeters");
     this->set_done(posPerimeters);
+}
+
+// GINGER_DETERMINISM_PROBE=1: hash everything prepare_infill produces, after each of its steps.
+// Slice twice, diff the two [DET] streams, and the first line that differs names the step that is
+// not reproducible. Written to hunt exactly that: 2026-07-27, five identical slices of the stool
+// produced two distinct G-codes (0.04 g apart, layers 3-14), and static reading of the parallel
+// loops had already sent me down one wrong path.
+// Ginger (2026-09-08): i punti di controllo del determinism probe sono gia' messi fra un passo e
+// l'altro della pipeline, quindi con GINGER_SP_PROFILE=1 servono anche da cronometro: si accumula
+// il tempo trascorso dal punto precedente e si stampa il totale per tappa a fine processo. Costa
+// una lettura di orologio per passo per oggetto, e dice quale passo prende i secondi.
+namespace {
+struct StageTimes {
+    std::mutex                                       mutex;
+    std::vector<std::pair<std::string, double>>      totals; // in ordine di prima comparsa
+    std::chrono::steady_clock::time_point            last;
+    bool                                             have_last = false;
+    static StageTimes &get() {
+        static StageTimes st;
+        static const bool reg = [] { std::atexit(&StageTimes::dump); return true; }();
+        (void) reg;
+        return st;
+    }
+    void mark(const char *stage) {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(mutex);
+        if (have_last) {
+            const double dt = std::chrono::duration<double>(now - last).count();
+            auto it = std::find_if(totals.begin(), totals.end(), [stage](const auto &e) { return e.first == stage; });
+            if (it == totals.end()) totals.emplace_back(stage, dt);
+            else                    it->second += dt;
+        }
+        last = now;
+        have_last = true;
+    }
+    static void dump() {
+        StageTimes &st = get();
+        double tot = 0.;
+        for (const auto &e : st.totals) tot += e.second;
+        fprintf(stderr, "[SPSTAGE] ============ pipeline di slicing (fra i punti di controllo) ============\n");
+        for (const auto &e : st.totals)
+            fprintf(stderr, "[SPSTAGE] %-28s %8.2f s\n", e.first.c_str(), e.second);
+        fprintf(stderr, "[SPSTAGE] totale %.2f s (le fasi in parallelo fra oggetti si sommano)\n", tot);
+    }
+};
+} // namespace
+
+static void determinism_probe(const PrintObject *po, const char *stage)
+{
+    static const bool prof = std::getenv("GINGER_SP_PROFILE") != nullptr;
+    if (prof)
+        StageTimes::get().mark(stage);
+    static const bool on = std::getenv("GINGER_DETERMINISM_PROBE") != nullptr;
+    if (! on)
+        return;
+    auto mix = [](uint64_t h, uint64_t v) { return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)); };
+    auto hash_pts = [&mix](uint64_t h, const Points &pts) {
+        for (const Point &pt : pts) {
+            h = mix(h, uint64_t(uint32_t(pt.x())));
+            h = mix(h, uint64_t(uint32_t(pt.y())));
+        }
+        return h;
+    };
+    // Two hashes per collection: one order-SENSITIVE, one commutative (a sum of per-surface
+    // hashes). Same set in a different order gives set=equal, ord=different, which is the whole
+    // question - a permutation is canonicalised with a sort, different geometry is a real bug.
+    // The per-surface hash is itself rotation-sensitive, so a contour starting at another vertex
+    // also shows up as ord-only. That distinction is what stopped me chasing a phantom twice.
+    auto hash_surfaces = [&mix, &hash_pts](uint64_t &h_ord, uint64_t &h_set, const Surfaces &ss) {
+        for (const Surface &s : ss) {
+            uint64_t one = mix(0xcbf29ce484222325ULL, uint64_t(s.surface_type));
+            one = hash_pts(one, s.expolygon.contour.points);
+            for (const Polygon &hole : s.expolygon.holes)
+                one = hash_pts(one, hole.points);
+            h_ord  = mix(h_ord, one);
+            h_set += one;   // commutative on purpose
+        }
+    };
+    uint64_t h_fill = 0xcbf29ce484222325ULL, h_slices = 0xcbf29ce484222325ULL, h_per = 0xcbf29ce484222325ULL;
+    uint64_t h_ribs = 0xcbf29ce484222325ULL, h_fills = 0xcbf29ce484222325ULL;
+    uint64_t h_fill_set = 0, h_slices_set = 0;
+    size_t   n_fill = 0;
+    for (const Layer *layer : po->layers()) {
+        for (const LayerRegion *region : layer->regions()) {
+            hash_surfaces(h_fill, h_fill_set, region->fill_surfaces.surfaces);
+            hash_surfaces(h_slices, h_slices_set, region->slices.surfaces);
+            n_fill  += region->fill_surfaces.surfaces.size();
+            Points pts;
+            region->perimeters.collect_points(pts);
+            h_per = hash_pts(h_per, pts);
+            pts.clear();
+            region->fills.collect_points(pts);
+            h_fills = hash_pts(h_fills, pts);
+        }
+        // The rib PLAN: it lives outside the entities and is only cashed in at G-code time, so a
+        // plan that varies moves the WALL while every perimeter still hashes the same.
+        for (const WallRibMerge &rib : layer->wall_ribs) {
+            h_ribs = hash_pts(h_ribs, rib.loop_keys);
+            h_ribs = hash_pts(h_ribs, rib.merged.points);
+            h_ribs = hash_pts(h_ribs, rib.anchors);
+            for (const Polygon &c : rib.corridors)
+                h_ribs = hash_pts(h_ribs, c.points);
+        }
+    }
+    std::fprintf(stderr, "[DET] %-22.22s %-26s fillord=%016llx fillset=%016llx per=%016llx "
+                         "ribs=%016llx fills=%016llx slicesord=%016llx slicesset=%016llx n=%zu\n",
+                 po->model_object() ? po->model_object()->name.c_str() : "?",
+                 stage, (unsigned long long) h_fill, (unsigned long long) h_fill_set,
+                 (unsigned long long) h_per, (unsigned long long) h_ribs,
+                 (unsigned long long) h_fills, (unsigned long long) h_slices,
+                 (unsigned long long) h_slices_set, n_fill);
 }
 
 void PrintObject::prepare_infill()
 {
     if (! this->set_started(posPrepareInfill))
         return;
+    determinism_probe(this, "0 enter");
     m_print->set_status(25, L("Generating infill regions"));
     if (m_typed_slices) {
         // To improve robustness of detect_surfaces_type() when reslicing (working with typed slices), see GH issue #7442.
@@ -422,6 +679,7 @@ void PrintObject::prepare_infill()
     // by the cummulative area of the previous $layerm->fill_surfaces.
     this->detect_surfaces_type();
     m_print->throw_if_canceled();
+    determinism_probe(this, "1 detect_surfaces_type");
 
     // Decide what surfaces are to be filled.
     // Here the stTop / stBottomBridge / stBottom infill is turned to just stInternal if zero top / bottom infill layers are configured.
@@ -432,11 +690,13 @@ void PrintObject::prepare_infill()
             region->prepare_fill_surfaces();
             m_print->throw_if_canceled();
         }
+    determinism_probe(this, "2 prepare_fill_surfaces");
 
 
     // Add solid fills to ensure the shell vertical thickness.
     this->discover_vertical_shells();
     m_print->throw_if_canceled();
+    determinism_probe(this, "3 vertical_shells");
 
     // Debugging output.
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
@@ -460,6 +720,7 @@ void PrintObject::prepare_infill()
     // one perimeter. Example of this is the bridge over the benchy lettering.
     this->discover_horizontal_shells();
     m_print->throw_if_canceled();
+    determinism_probe(this, "4 horizontal_shells");
 
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
@@ -482,6 +743,7 @@ void PrintObject::prepare_infill()
     //FIXME This does not likely merge surfaces, which are supported by a material with different colors, but same properties.
     this->process_external_surfaces();
     m_print->throw_if_canceled();
+    determinism_probe(this, "5 external_surfaces");
 
     // Debugging output.
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
@@ -502,6 +764,7 @@ void PrintObject::prepare_infill()
     // Also one wishes the perimeters to be supported by a full infill.
     this->clip_fill_surfaces();
     m_print->throw_if_canceled();
+    determinism_probe(this, "6 clip_fill_surfaces");
 
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
@@ -513,19 +776,44 @@ void PrintObject::prepare_infill()
     } // for each region
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
+    // Ginger: declassa a sparse i cordoli di solid troppo stretti per essere un pavimento.
+    // DEVE stare qui: dopo che le fill surfaces sono definitive, ma PRIMA di bridge_over_infill(),
+    // che alla fine ricostruisce il generatore del lightning (prepare_lightning_infill_data). Se
+    // girasse dopo, l'area restituita allo sparse non esisterebbe per il generatore, nessun ramo ci
+    // crescerebbe dentro e resterebbe vuota.
+    this->demote_narrow_solid_infill();
+    m_print->throw_if_canceled();
+    determinism_probe(this, "6b demote_narrow_solid");
+    // Prima di bridge_over_infill, che costruisce gli alberi del lightning: le zone restituite qui ci sono gia'.
+    return_unfillable_solid_to_sparse(this, "prima dei ponti");
+    m_print->throw_if_canceled();
+
     // the following step needs to be done before combination because it may need
     // to remove only half of the combined infill
     this->bridge_over_infill();
+    m_print->throw_if_canceled();
+    determinism_probe(this, "7 bridge_over_infill");
+    // Dopo: la striscia di ancoraggio sotto i ponti interni nasce li' dentro (gli alberi l'hanno vista sparse).
+    return_unfillable_solid_to_sparse(this, "dopo i ponti");
     m_print->throw_if_canceled();
 
     // combine fill surfaces to honor the "infill every N layers" option
     this->combine_infill();
     m_print->throw_if_canceled();
+    determinism_probe(this, "8 combine_infill");
 
-    // Ginger single_path_wall_ribs: plan the wall rib merges and carve their corridors out of
+    // Ginger continuous_path_infill_as_wall: the wall takes over the lightning branches. Must run
+    // BEFORE the rib planner (which then sees the fused loop as an ordinary candidate) and after
+    // the fill surfaces are final (it carves the gorges out of them).
+    this->fuse_lightning_into_walls();
+    m_print->throw_if_canceled();
+    determinism_probe(this, "9 fuse_walls");
+
+    // Ginger wall_ribs: plan the wall rib merges and carve their corridors out of
     // the final fill surfaces (must run last, when fill_surfaces are final).
     this->generate_wall_ribs();
     m_print->throw_if_canceled();
+    determinism_probe(this, "10 wall_ribs");
 
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
@@ -544,7 +832,7 @@ void PrintObject::prepare_infill()
     this->set_done(posPrepareInfill);
 }
 
-// Ginger single_path_wall_ribs: dry-run (materialize=false) or grow (materialize=true) the
+// Ginger wall_ribs: dry-run (materialize=false) or grow (materialize=true) the
 // foundation BUTTRESS of one rib link. The rib at `rib_layer` spans `link_a` (on the walk) to
 // `link_b` (on the spliced loop) but stands on nothing - with a big nozzle the sparse infill
 // is far too coarse to catch it, and one solidified pad below would itself bridge over air.
@@ -631,7 +919,45 @@ static bool build_rib_buttress(Layer *rib_layer, const Point &link_a, const Poin
                                 append(open_lines, ee->as_polyline().lines());
             if (best > double(stagger))
                 return false; // no wall continues under the base: this side cannot carry it
-            const Point tip = foot + (dir * len).cast<coord_t>();
+            // Ginger (2026-10-10, poppot plate 2): la punta del moncone deve stare ad almeno uno stagger da ogni ALTRO
+            // cordone. Il controllo dei conflitti qui sotto considera "proprio" tutto il walk unito (che, attraverso la
+            // colonna, contiene anche l'anello del foro opposto) ed esenta le curve proprie vicine alla punta: la punta
+            // arrivava sul muro opposto e ci ripassava sopra (42 mm di cordone doppio). Si esclude solo il tratto del muro
+            // sotto il piede; se la punta non ci sta, il moncone di questo layer si accorcia (la rib sopra resta retta dal
+            // moncone e dal muro opposto). Sotto uno stagger il moncone e' rientrato nel muro.
+            double len_eff = len;
+            {
+                const double foot_zone = 2. * double(stagger);
+                Lines clearance = open_lines;
+                for (const Polygon &pg : bead_polys)
+                    for (const Line &l : pg.lines())
+                        if (l.distance_to(foot) > foot_zone)
+                            clearance.emplace_back(l);
+                auto clear_at = [&](double L) {
+                    const Point t = foot + (dir * L).cast<coord_t>();
+                    for (const Line &l : clearance)
+                        if (l.distance_to(t) < double(stagger))
+                            return false;
+                    return true;
+                };
+                while (len_eff > double(stagger) && ! clear_at(len_eff))
+                    len_eff -= 0.25 * double(stagger);
+                if (len_eff <= double(stagger))
+                    return true; // no room for a stub here: it melts back into the wall
+            }
+            const Point tip = foot + (dir * len_eff).cast<coord_t>();
+            // Ginger: il gradino deve stare DENTRO la sezione del pezzo a
+            // questo layer. Il rib in alto puo' collegare il muro a un anello che qui sotto non
+            // esiste ancora (la figura si allarga salendo): senza questo vincolo la fondazione
+            // cresceva fuori dal contorno, 37 mm di cordone nel vuoto per 58 layer sulla figura
+            // (forniturepallotta, z 365-416). Fuori dalla sezione = niente fondazione = niente rib.
+            if (! below->lslices.empty()) {
+                bool inside = false;
+                for (const ExPolygon &e : below->lslices)
+                    if (e.contains(Line(foot, tip))) { inside = true; break; }
+                if (! inside)
+                    return false;
+            }
             // The ride walk is the stub's OWN curve (contact legal near the foot); every
             // other bead is foreign - the stub must neither cross nor ride any of them.
             const void *ride_tag = ride_merge != nullptr ? (const void *) ride_merge : (const void *) ride_loop;
@@ -729,7 +1055,7 @@ static bool build_rib_buttress(Layer *rib_layer, const Point &link_a, const Poin
     return false;
 }
 
-// Ginger single_path_wall_ribs. For every layer (sequential, bottom-up), the closed wall loops
+// Ginger wall_ribs. For every layer (sequential, bottom-up), the closed wall loops
 // of each island are planned into ONE walk with rib connectors (plan_wall_ribs, Prim over the
 // loops). Running here - instead of at G-code time - buys the two properties the ribs need:
 //  - the rib CORRIDORS are subtracted from the layer's fill surfaces, so sparse/solid/top/bottom
@@ -738,6 +1064,492 @@ static bool build_rib_buttress(Layer *rib_layer, const Point &link_a, const Poin
 //    allows it, so the rib columns stack and are self-standing instead of landing on air over
 //    sparse infill.
 // GCode::extrude_perimeters consumes the stored plan by matching loop first points.
+// Ginger continuous_path_infill_as_wall. The outer wall loop of every island takes over the layer's
+// Lightning branches: instead of a branch being anchored against the wall (a T junction - the
+// "anchor" that shows through transparent material) the loop itself detours inward around each
+// branch, goes around it and comes back. Geometry in WallFusion.cpp; here is the plumbing.
+//
+// Why it can run here at all: prepare_infill() builds the Lightning generator inside
+// bridge_over_infill(), the fill surfaces are final after combine_infill(), the perimeters have
+// existed since posPerimeters - and generate_wall_ribs() has not run yet. So this is the one spot
+// where the fused loop can be born and still be treated as an ordinary wall loop by everything
+// downstream: the rib planner, the seam, the wall speed/flow, the role-preserving re-emission.
+static bool wall_fusion_enabled(const PrintRegionConfig &cfg)
+{
+    // The gorge is one spacing wide: a second concentric wall loop has nowhere to go, and a
+    // scanline pattern would cut the island into one cell per chord. Outside these conditions the
+    // toggle silently falls back to the normal infill rings (which is what the UI says).
+    // Ginger (2026-09-28): NON serve connect_infill. La fusione non connette il riempimento: lo toglie e
+    // fa percorrere gli alberi al muro, e funziona con qualunque fill_multiline (LN80 40% a ml=1: 139/139
+    // isole complete, sparse 0, travel 2.4 m). Col lightning connect_infill vale solo a ml=2 (vedi
+    // infill_pattern_can_connect): legata a lui, la fusione a 1 linea sarebbe diventata irraggiungibile.
+    return cfg.continuous_path_infill_as_wall &&
+           cfg.sparse_infill_pattern == ipLightning && cfg.wall_loops == 1 &&
+           cfg.sparse_infill_density > 0;
+}
+
+// Rebuild a wall loop from a fused ring. Stretches still lying on the original loop keep their
+// source path's attributes - role, flow, width, height - so the overhang/bridge segmentation the
+// PerimeterGenerator computed survives the fusion. The new gorge flanks inherit the DOMINANT
+// path's role, i.e. they are ordinary wall.
+//
+// They used to be tagged erOverhangPerimeter ("a branch hangs over the void by definition"), which
+// is false: Lightning trees stack, so the gorge of layer N sits on the gorge of layer N-1. Measured
+// on the stool, 99.7-100% of the flank length has material directly underneath within half a bead -
+// the same figure as the outer wall itself. The tag cost 45.4 m of the print (115 layers against 9
+// with real overhang) printed at 24.9 mm/s instead of 37.1, plus a wall painted blue in the
+// preview. A flank that really does hang is caught downstream like any other wall: detect_overhang
+// _wall compares against the layer below, which is the only thing that can tell.
+static ExtrusionLoop rebuild_fused_loop(const Polygon &ring, const ExtrusionLoop &src, const coord_t tol)
+{
+    Lines               lines;
+    std::vector<size_t> owner;
+    std::vector<float>  line_w;  // Ginger (2026-10-01): larghezza del segmento sorgente
+    bool                src_var = false;
+    for (size_t pi = 0; pi < src.paths.size(); ++ pi) {
+        src_var |= src.paths[pi].has_variable_width();
+        size_t si = 0;
+        for (const Line &l : src.paths[pi].polyline.lines()) {
+            lines.emplace_back(l);
+            owner.emplace_back(pi);
+            line_w.emplace_back(src.paths[pi].segment_width(si ++));
+        }
+    }
+    // The dominant path lends its flow to the new stretches - never whatever short special
+    // stretch the loop happens to start with (same rule as the rib planner).
+    size_t dom = 0;
+    double dom_len = -1.;
+    for (size_t pi = 0; pi < src.paths.size(); ++ pi)
+        if (const double l = src.paths[pi].polyline.length(); l > dom_len) {
+            dom_len = l;
+            dom     = pi;
+        }
+
+    Points pts = ring.points;
+    if (pts.size() < 3)
+        return ExtrusionLoop();
+    pts.emplace_back(pts.front());
+
+    const size_t       n = pts.size() - 1;
+    std::vector<int>   seg_owner(n, -1);
+    std::vector<float> seg_w(n, -1.f);
+    if (! lines.empty()) {
+        AABBTreeLines::LinesDistancer<Line> src_d(lines);
+        for (size_t k = 0; k < n; ++ k) {
+            const Point mid = (pts[k] + pts[k + 1]) / 2;
+            auto [d, idx, np] = src_d.distance_from_lines_extra<false>(mid);
+            (void) np;
+            if (d <= double(tol) && idx < owner.size()) {
+                seg_owner[k] = int(owner[idx]);
+                seg_w[k]     = line_w[idx];
+            }
+        }
+    }
+
+    ExtrusionLoop out(src.loop_role());
+    size_t        k = 0;
+    while (k < n) {
+        size_t m = k;
+        while (m + 1 < n && seg_owner[m + 1] == seg_owner[k])
+            ++ m;
+        const ExtrusionPath &proto = src.paths[seg_owner[k] >= 0 ? size_t(seg_owner[k]) : dom];
+        ExtrusionPath        p(proto.role(), proto.mm3_per_mm, proto.width, proto.height);
+        p.polyline.points.assign(pts.begin() + k, pts.begin() + m + 2);
+        if (src_var) {
+            // Ginger (2026-10-01): larghezza di ogni segmento dal segmento sorgente (le gole nuove: nominale)
+            for (size_t q = k; q <= m; ++ q)
+                p.widths.push_back(seg_w[q] > 0.f ? seg_w[q] : proto.width);
+            p.update_nominal_from_widths();
+        }
+        out.paths.emplace_back(std::move(p));
+        k = m + 1;
+    }
+    return out;
+}
+
+void PrintObject::fuse_lightning_into_walls()
+{
+    // Start from the walls the PerimeterGenerator produced, whatever a previous pass did to them:
+    // prepare_infill re-runs on its own (any posPrepareInfill option), and the fusion is not
+    // idempotent - see Layer::WallFusionUndo. The island census goes with it, or a stale entry
+    // would keep the lining off after the toggle is switched back.
+    for (Layer *layer : m_layers) {
+        for (Layer::WallFusionUndo &undo : layer->wall_fusion_undo)
+            *undo.island = undo.original;
+        layer->wall_fusion_undo.clear();
+        layer->wall_fused_islands.clear();
+    }
+    if (m_lightning_generator == nullptr)
+        return;
+    bool enabled = false;
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id)
+        if (wall_fusion_enabled(this->printing_region(region_id).config())) {
+            enabled = true;
+            break;
+        }
+    if (! enabled)
+        return;
+
+    BOOST_LOG_TRIVIAL(debug) << "Fusing lightning into walls - start";
+    const bool profiling = wall_fusion_profiling();
+    const auto prof_t0   = std::chrono::steady_clock::now();
+    if (profiling)
+        g_wall_fusion_profile.reset();
+    const bool fusion_debug = std::getenv("GINGER_FUSION_DEBUG") != nullptr;
+    const bool no_carve     = std::getenv("GINGER_FUSION_NOCARVE") != nullptr;
+    const bool no_replace   = std::getenv("GINGER_FUSION_NOREPLACE") != nullptr;
+    // No pruning: in a fused island the wall is the ONLY thing printed, so a branch the fusion
+    // refuses is a branch nobody prints. GINGER_FUSION_PRUNE_W is left as an experiment knob; any
+    // value above zero trades supports for tidier walls, and the island keeps its sparse fill.
+    double     prune_widths = 0.;
+    if (const char *e = std::getenv("GINGER_FUSION_PRUNE_W"))
+        prune_widths = std::max(0., atof(e));
+    if (fusion_debug)
+        std::fprintf(stderr, "[FUSION] object layers=%zu generator layers=%zu\n",
+                     m_layers.size(), m_lightning_generator->layerCount());
+    std::atomic<size_t> stat_islands { 0 }, stat_fused { 0 }, stat_gorges { 0 },
+                        stat_extra_loops { 0 }, stat_complete { 0 };
+    // Every ring the fusion returns is simplified to this, like every other loop in the slice
+    // (clamped per region below - see the note where params.resolution is set).
+    // GINGER_FUSION_RES_W scales it while we calibrate the gorge tip: coarser means fewer points
+    // but sharper corners for the motion planner to slow down at, 0 turns the simplification off.
+    double res_w = 1.;
+    if (const char *e = std::getenv("GINGER_FUSION_RES_W"))
+        res_w = std::max(0., atof(e));
+    const coord_t scaled_resolution = coord_t(res_w * scaled<double>(
+        m_print->config().resolution.value > EPSILON ? m_print->config().resolution.value : EPSILON));
+
+    // One layer never reads another: the undo record, the fused-island census and the fill surfaces
+    // it touches all belong to the layer, and the Lightning generator is only read. The rest of
+    // prepare_infill is parallel for the same reason - leaving this loop serial made the fusion the
+    // one sequential stretch in the middle of it.
+    const size_t layer_count = std::min(m_layers.size(), m_lightning_generator->layerCount());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, layer_count),
+        [this, &stat_islands, &stat_fused, &stat_gorges, &stat_extra_loops, &stat_complete,
+         profiling, no_carve, no_replace, prune_widths, scaled_resolution, res_w]
+        (const tbb::blocked_range<size_t> &range) {
+    for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
+        m_print->throw_if_canceled();
+        Layer *layer = m_layers[layer_idx];
+        const FillLightning::Layer &trees = m_lightning_generator->getTreesForLayer(layer_idx);
+
+        for (LayerRegion *layerm : layer->regions()) {
+            const PrintRegionConfig &cfg = layerm->region().config();
+            if (! wall_fusion_enabled(cfg) || layerm->perimeters.entities.empty())
+                continue;
+            const coord_t spacing = layerm->flow(frExternalPerimeter).scaled_spacing();
+            if (spacing <= 0)
+                continue;
+
+            WallFusionParams params;
+            params.spacing      = spacing;
+            // R3 threshold, in multiples of the wall spacing. Tunable while we calibrate it against
+            // real trees: it decides how many anchors the fusion actually removes.
+            params.prune_length = coord_t(prune_widths * double(spacing));
+            params.root_reach   = coord_t(1.5 * double(spacing));
+            params.root_min_gap = coord_t(2.0 * double(spacing));
+            // Never coarser than one part in 500 of the bead: past that the gorge tip stops being
+            // a turn and becomes a corner the motion planner has to brake for. Measured on the
+            // stool, simplifying all the way to the print resolution (0.05 mm) buys 21% fewer moves
+            // and costs 14 minutes of print - the wrong trade on a machine that is already slow.
+            // At the clamp the move count still drops 10% and the estimate does not move at all.
+            params.resolution   = coord_t(res_w * std::min(double(scaled_resolution),
+                                                           double(spacing) / 500.));
+
+            // The whole layer's tree, once. line_overlap = 0: the junction shortening that
+            // convertToLines applies for printing would break the tube at every fork.
+            Polygons island_outers;
+            for (const ExtrusionEntity *ee : layerm->perimeters.entities)
+                if (const auto *island = dynamic_cast<const ExtrusionEntityCollection*>(ee))
+                    for (const ExtrusionEntity *e : island->entities)
+                        if (const auto *loop = dynamic_cast<const ExtrusionLoop*>(e))
+                            if (Polygon poly = loop->polygon(); poly.area() > 0)
+                                island_outers.emplace_back(std::move(poly));
+            if (island_outers.empty())
+                continue;
+            WallFusionTimer prof_convert(g_wall_fusion_profile.convert, profiling);
+            const Polylines layer_branches = trees.convertToLines(island_outers, 0);
+            prof_convert.stop();
+            if (layer_branches.empty())
+                continue;
+
+            Polygons carve_gorges;
+            const char *stage = "start";
+            try {
+            for (ExtrusionEntity *&island_ee : layerm->perimeters.entities) {
+                auto *island = dynamic_cast<ExtrusionEntityCollection*>(island_ee);
+                if (island == nullptr || island->entities.empty())
+                    continue;
+                // The island is its outer loop plus one loop per hole (holes come back clockwise),
+                // and every one of them is wall the branches may root on. The material between them
+                // is what the fusion reshapes.
+                std::vector<ExtrusionLoop*> src_loops;
+                ExtrusionLoop              *outer   = nullptr;
+                double                      outer_a = 0.;
+                for (ExtrusionEntity *e : island->entities)
+                    if (auto *loop = dynamic_cast<ExtrusionLoop*>(e)) {
+                        if (loop->paths.empty())
+                            continue;
+                        src_loops.emplace_back(loop);
+                        if (const double a = loop->polygon().area(); a > outer_a) {
+                            outer_a = a;
+                            outer   = loop;
+                        }
+                    }
+                if (outer == nullptr)
+                    continue;
+                ++ stat_islands;
+
+                stage = "clip-branches";
+                ExPolygon island_shape(outer->polygon());
+                for (const ExtrusionLoop *loop : src_loops)
+                    if (loop != outer) {
+                        Polygon hole = loop->polygon();
+                        if (hole.is_counter_clockwise())
+                            hole.make_clockwise();
+                        island_shape.holes.emplace_back(std::move(hole));
+                    }
+                // Clipping to the island's MATERIAL (holes excluded) is all the guard that is
+                // needed: a branch is either inside the region the fusion reshapes, or it is not
+                // this island's business.
+                WallFusionTimer prof_clip(g_wall_fusion_profile.clip, profiling);
+                const Polylines branches = intersection_pl(layer_branches, island_shape);
+                prof_clip.stop();
+                if (branches.empty())
+                    continue;
+                if (profiling)
+                    g_wall_fusion_profile.islands.fetch_add(1, std::memory_order_relaxed);
+
+                stage = "fuse";
+                WallFusionResult res = fuse_wall_with_branches(island_shape, branches, params);
+                // Ginger (2026-11-14, flange hollow walls): the boolean can return slivers - rings of a
+                // millimetre or so where a mouth meets the collar. They skip the sliver rule the walls
+                // went through in PerimeterGenerator (same threshold, same wall_ribs gate: 4 beads, below
+                // which the rib planner cannot weld a loop anyway), so the walk stopped, printed a 0.35 mm
+                // loop and came back: 73 travels over 36 layers of the flange.
+                if (cfg.wall_ribs && ! outer->paths.empty()) {
+                    const double min_len = 4. * double(outer->paths.front().width) * double(scale_(1.));
+                    res.loops.erase(std::remove_if(res.loops.begin(), res.loops.end(),
+                                                   [min_len](const Polygon &p) { return p.length() < min_len; }),
+                                    res.loops.end());
+                }
+                // A branch that roots on no wall at all opens no mouth, but its tube still punches
+                // a hole in the region: the wall comes back with one more ring, which the rib
+                // planner welds like any other loop. Bailing out on gorges == 0 left exactly those
+                // islands to the infill - the lone stub under a top shell, where the demand appears
+                // in the middle of the island and the tree never reaches the perimeter (stool: the
+                // 10 layers that still printed sparse, mostly the lining ring around such a stub).
+                // The bail is now "the boolean changed nothing": same rings in, same rings out.
+                const size_t rings_in = 1 + island_shape.holes.size();
+                if (res.loops.empty() || (res.gorges == 0 && res.loops.size() <= rings_in))
+                    continue;
+
+                // The returned rings are the boundary of the reshaped region: they REPLACE the
+                // island's loop set. Two loops may have merged into one (a branch bridging a hole
+                // to the outer wall) or one may have split, so the mapping is by geometry, not by
+                // count: each ring takes its attributes - role, flow, width, the overhang/bridge
+                // segmentation - from the source loop it mostly runs on, and a ring that matches
+                // nothing (an inner ring around a demoted branch) borrows the outer loop's. A
+                // source loop that no ring claims has been absorbed into another one and goes.
+                stage = "rebuild";
+                WallFusionTimer prof_match(g_wall_fusion_profile.match, profiling);
+                const coord_t tol = spacing / 4;
+                // One tree over ALL the source loops, with a line -> loop map: a ring point is
+                // charged to the loop it is nearest to, in a single query, instead of being tested
+                // against every loop in turn. Same winner (a point within tol of two loops at once
+                // sits on the seam between them and cannot decide anything), one tree build and one
+                // descent per point instead of `src_loops.size()`.
+                Lines               src_lines;
+                std::vector<size_t> line_owner;
+                for (size_t s = 0; s < src_loops.size(); ++ s)
+                    for (const Line &l : src_loops[s]->polygon().lines()) {
+                        src_lines.emplace_back(l);
+                        line_owner.emplace_back(s);
+                    }
+                AABBTreeLines::LinesDistancer<Line> src_d(src_lines);
+                std::vector<int>    proto_of(res.loops.size(), -1);
+                std::vector<size_t> hits(src_loops.size());
+                for (size_t i = 0; src_lines.size() > 0 && i < res.loops.size(); ++ i) {
+                    std::fill(hits.begin(), hits.end(), size_t(0));
+                    for (const Point &pt : res.loops[i].points) {
+                        auto [d, idx, np] = src_d.distance_from_lines_extra<false>(pt);
+                        (void) np;
+                        if (d <= double(tol) && idx < line_owner.size())
+                            ++ hits[line_owner[idx]];
+                    }
+                    size_t best_hits = 0;
+                    for (size_t s = 0; s < src_loops.size(); ++ s)
+                        if (hits[s] > best_hits) {
+                            best_hits   = hits[s];
+                            proto_of[i] = int(s);
+                        }
+                }
+                // One ring per source loop: the largest claimant wins, the rest are new curves.
+                std::vector<int> ring_of(src_loops.size(), -1);
+                for (size_t i = 0; i < res.loops.size(); ++ i)
+                    if (proto_of[i] >= 0) {
+                        const int s = proto_of[i];
+                        if (ring_of[s] < 0 ||
+                            std::abs(res.loops[i].area()) > std::abs(res.loops[size_t(ring_of[s])].area()))
+                            ring_of[s] = int(i);
+                    }
+
+                prof_match.stop();
+                WallFusionTimer prof_rebuild(g_wall_fusion_profile.rebuild, profiling);
+
+                if (! no_replace) {
+                    // Deep copy first: this rewrites the island's whole entity list, and the next
+                    // prepare_infill has to be able to put the pristine walls back (Layer::
+                    // WallFusionUndo). Non-loop entities (Arachne's open beads) are carried over
+                    // untouched, in place.
+                    layer->wall_fusion_undo.push_back(Layer::WallFusionUndo{ island, *island });
+                    // By value: `outer` points into the entity list this loop is about to delete,
+                    // and the rings that match no source loop still need its attributes.
+                    const ExtrusionLoop outer_proto = *outer;
+
+                    std::vector<char>   ring_used(res.loops.size(), 0);
+                    ExtrusionEntitiesPtr rebuilt;
+                    rebuilt.reserve(island->entities.size() + res.loops.size());
+                    for (ExtrusionEntity *e : island->entities) {
+                        auto *loop = dynamic_cast<ExtrusionLoop*>(e);
+                        const auto it = std::find(src_loops.begin(), src_loops.end(), loop);
+                        if (loop == nullptr || it == src_loops.end()) {
+                            rebuilt.emplace_back(e);           // not a wall loop: keep as it is
+                            continue;
+                        }
+                        const int r = ring_of[size_t(it - src_loops.begin())];
+                        ExtrusionLoop fused = r < 0 ? ExtrusionLoop()
+                                                    : rebuild_fused_loop(res.loops[size_t(r)], *loop, tol);
+                        if (! fused.paths.empty()) {
+                            ring_used[size_t(r)] = 1;
+                            rebuilt.emplace_back(new ExtrusionLoop(std::move(fused)));
+                        }
+                        delete e;                              // absorbed into another ring, or rebuilt
+                    }
+                    for (size_t i = 0; i < res.loops.size(); ++ i)
+                        if (! ring_used[i]) {
+                            ExtrusionLoop extra = rebuild_fused_loop(res.loops[i], outer_proto, tol);
+                            if (! extra.paths.empty()) {
+                                rebuilt.emplace_back(new ExtrusionLoop(std::move(extra)));
+                                ++ stat_extra_loops;
+                            }
+                        }
+                    if (rebuilt.empty()) {                     // never leave an island with no wall
+                        *island = layer->wall_fusion_undo.back().original;
+                        layer->wall_fusion_undo.pop_back();
+                        continue;
+                    }
+                    island->entities = std::move(rebuilt);
+                }
+                ++ stat_fused;
+                stat_gorges += res.gorges;
+                append(carve_gorges, res.carve);
+                // Nothing was refused, so the island needs no sparse fill at all: the wall IS the
+                // infill, ring included.
+                if (res.left_to_infill == 0) {
+                    layer->wall_fused_islands.emplace_back(island_shape.contour);
+                    ++ stat_complete;
+                }
+            }
+
+            // R7: what became wall must not be printed again by the infill. Two levels of that.
+            // Where the wall took the island's WHOLE tree, the sparse surface goes away completely:
+            // leaving it turned the single-path connector into a bead walking the outline of every
+            // carved gorge (93% of the leftover fill ran 2.3 mm from a flank, supporting nothing).
+            // Everywhere else - islands that pruned or hid a branch behind the hole guard, and any
+            // solid/top/bottom surface, which is real material sitting on the fused wall - the
+            // surface is only carved along the gorges.
+            stage = "carve";
+            WallFusionTimer prof_surfaces(g_wall_fusion_profile.surfaces, profiling);
+            // ...unless the user wants the sparse ring on every layer: then the fused island keeps
+            // its surface, and the fill lays that ring around the gorges instead of nothing.
+            const bool keep_ring = cfg.continuous_path_infill_ring_always;
+            if ((! carve_gorges.empty() && ! no_carve) || ! layer->wall_fused_islands.empty()) {
+                Surfaces out;
+                out.reserve(layerm->fill_surfaces.surfaces.size());
+                for (const Surface &s : layerm->fill_surfaces.surfaces) {
+                    if (! keep_ring && s.surface_type == stInternal && ! s.expolygon.contour.points.empty() &&
+                        Slic3r::contains(layer->wall_fused_islands, s.expolygon.contour.points.front()))
+                        continue;
+                    if (no_carve || carve_gorges.empty())
+                        out.emplace_back(s);
+                    else
+                        for (ExPolygon &e : diff_ex(s.expolygon, carve_gorges))
+                            out.emplace_back(Surface(s, std::move(e)));
+                }
+                layerm->fill_surfaces.surfaces = std::move(out);
+            }
+            } catch (const std::exception &ex) {
+                std::fprintf(stderr, "[FUSION] EXCEPTION layer=%zu stage=%s : %s\n",
+                             layer_idx, stage, ex.what());
+                throw;
+            }
+        }
+    }
+    }); // tbb::parallel_for over the layers
+
+    if (fusion_debug)
+        std::fprintf(stderr, "[FUSION] islands=%zu fused=%zu complete=%zu gorges=%zu extra_loops=%zu\n",
+                     stat_islands.load(), stat_fused.load(), stat_complete.load(),
+                     stat_gorges.load(), stat_extra_loops.load());
+    if (profiling)
+        g_wall_fusion_profile.dump(this->model_object()->name.c_str(),
+                                   std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now() - prof_t0).count());
+    BOOST_LOG_TRIVIAL(debug) << "Fusing lightning into walls - end";
+}
+
+// GINGER_SP_PROFILE=1: dove vanno i secondi del pianificatore dei rib (plate 3: 3.9 s).
+namespace {
+// Chiave della memoria di link_allowed: i due capi del link, in coordinate scalate.
+struct LinkKey {
+    coord_t ax, ay, bx, by;
+    bool operator==(const LinkKey &o) const { return ax == o.ax && ay == o.ay && bx == o.bx && by == o.by; }
+};
+struct LinkKeyHash {
+    size_t operator()(const LinkKey &k) const {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (coord_t v : { k.ax, k.ay, k.bx, k.by })
+            h = (h ^ uint64_t(uint32_t(v))) * 0x100000001b3ULL;
+        return size_t(h);
+    }
+};
+struct RibProf {
+    enum Ph : unsigned { phPrep, phPlan, phLinkAllowed, phCanFound, phFound, phCarve, N };
+    static const char *name(unsigned i) {
+        static const char *n[N] = { "raccolta loop/muri/solidi", "plan_wall_ribs", "  di cui link_allowed (lslices)",
+                                    "  di cui can_found (dry-run)", "buttress materializzati", "carve delle fill surfaces" };
+        return n[i];
+    }
+    std::atomic<uint64_t> ns[N] {}, cnt[N] {}, link_calls {}, link_hits {};
+    static bool enabled() { static const bool on = std::getenv("GINGER_SP_PROFILE") != nullptr; return on; }
+    static RibProf &get() {
+        static RibProf p;
+        static const bool reg = [] { std::atexit(&RibProf::dump); return true; }();
+        (void) reg;
+        return p;
+    }
+    static void dump() {
+        RibProf &p = get();
+        if (p.cnt[phPlan].load() == 0)
+            return;
+        fprintf(stderr, "[RIBPROF] ============ pianificatore rib ============\n");
+        for (unsigned i = 0; i < N; ++ i)
+            fprintf(stderr, "[RIBPROF] %-32s %8.2f s  (%llu chiamate)\n", name(i), double(p.ns[i].load()) * 1e-9,
+                    (unsigned long long) p.cnt[i].load());
+        fprintf(stderr, "[RIBPROF] link_allowed: %llu richieste, %llu servite dalla memoria\n",
+                (unsigned long long) p.link_calls.load(), (unsigned long long) p.link_hits.load());
+    }
+    struct Scope {
+        unsigned ph; std::chrono::steady_clock::time_point t0; bool on;
+        explicit Scope(unsigned ph_) : ph(ph_), on(RibProf::enabled()) { if (on) t0 = std::chrono::steady_clock::now(); }
+        ~Scope() { if (on) { auto &p = RibProf::get();
+            p.ns[ph] += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            ++ p.cnt[ph]; } }
+    };
+};
+} // namespace
+
 void PrintObject::generate_wall_ribs()
 {
     for (Layer *layer : m_layers)
@@ -745,7 +1557,10 @@ void PrintObject::generate_wall_ribs()
     bool enabled = false;
     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
         const PrintRegionConfig &cfg = this->printing_region(region_id).config();
-        if (cfg.single_path_mode && cfg.single_path_wall_ribs) {
+        // Ginger (2026-09-26): i rib non dipendono piu' dal percorso continuo. Uniscono i loop di
+        // parete in un percorso solo aggiungendo cordoni di collegamento: e' l'analogo di connect_infill
+        // sulle pareti, non un figlio dell'instradamento.
+        if (cfg.wall_ribs) {
             enabled = true;
             break;
         }
@@ -781,6 +1596,18 @@ void PrintObject::generate_wall_ribs()
         support.prev_solid     = &prev_solid;
         Polygons   layer_walls;
         ExPolygons layer_solid;
+        // Ginger (2026-09-08): le bbox delle sezioni del layer, calcolate UNA volta. Il test di
+        // contenimento del link (link_allowed) chiamava ExPolygon::contains(Line), che ricalcola
+        // l'estensione dell'intera expolygon e poi fa una differenza Clipper: 146 us a chiamata,
+        // 2.3 s dei 3.5 s del pianificatore sulla plate 3, quasi tutti su sezioni che non
+        // c'entravano niente. Se un capo del link e' fuori dalla bbox della sezione, contains e'
+        // falsa per forza (un poligono sta dentro la propria bbox), quindi la si salta.
+        std::unordered_map<LinkKey, bool, LinkKeyHash> link_memo;
+        std::vector<BoundingBox> lslice_bb;
+        lslice_bb.reserve(layer->lslices.size());
+        for (const ExPolygon &e : layer->lslices)
+            lslice_bb.emplace_back(get_extents(e));
+        { RibProf::Scope rib_scope(RibProf::phPrep);
         for (LayerRegion *layerm : layer->regions()) {
             for (const ExtrusionEntity *island_ee : layerm->perimeters.entities)
                 if (const auto *island = dynamic_cast<const ExtrusionEntityCollection*>(island_ee))
@@ -791,9 +1618,10 @@ void PrintObject::generate_wall_ribs()
                 if (s.is_solid())
                     layer_solid.emplace_back(s.expolygon);
         }
+        }
         for (LayerRegion *layerm : layer->regions()) {
             const PrintRegionConfig &cfg = layerm->region().config();
-            if (! (cfg.single_path_mode && cfg.single_path_wall_ribs))
+            if (! cfg.wall_ribs)
                 continue;
             // One collection per island inside LayerRegion::perimeters.
             for (const ExtrusionEntity *island_ee : layerm->perimeters.entities) {
@@ -858,16 +1686,46 @@ void PrintObject::generate_wall_ribs()
                 // bead tighter than this, so it fuses into the rib flanks.
                 params.corridor_offset = coord_t(scale_(0.5 * width));
                 // A rib longer than this is worse than the short travel it replaces.
-                params.max_link_length = coord_t(scale_(cfg.single_path_wall_rib_max_length.value));
+                params.max_link_length = coord_t(scale_(cfg.wall_rib_max_length.value));
                 // Per-layer column drift budget: about 45 deg of lean, whichever of half a
                 // bead / one layer height is smaller.
                 params.max_drift       = std::min(coord_t(scale_(0.5 * width)), coord_t(scale_(layer->height)));
                 params.extra_obstacles = extra_obstacles.empty() ? nullptr : &extra_obstacles;
                 params.support         = &support;
+                // Ginger: il link del rib deve stare dentro la sezione del
+                // pezzo (lslices): mai un cordone attraverso una concavita' o fra due lobi.
+                // Ginger (2026-09-08): il test costa una differenza Clipper contro l'intera sezione
+                // del layer (146 us) e il pianificatore ripropone gli stessi candidati a ogni giro di
+                // Prim, quindi la risposta si ricorda per isola: e' una funzione pura di (a, b) e
+                // delle lslices, che dentro un piano non cambiano. Sulla plate 3 erano 2.3 s dei 3.5
+                // del pianificatore.
+                link_memo.clear();
+                params.link_allowed    = [layer, &lslice_bb, &link_memo](const Point &a, const Point &b) {
+                    RibProf::Scope rib_scope(RibProf::phLinkAllowed);
+                    if (RibProf::enabled()) ++ RibProf::get().link_calls;
+                    if (layer->lslices.empty())
+                        return true;
+                    const LinkKey key { a.x(), a.y(), b.x(), b.y() };
+                    auto it = link_memo.find(key);
+                    if (it != link_memo.end()) {
+                        if (RibProf::enabled()) ++ RibProf::get().link_hits;
+                        return it->second;
+                    }
+                    const Line l(a, b);
+                    bool ok = false;
+                    for (size_t i = 0; i < layer->lslices.size() && ! ok; ++ i) {
+                        if (! lslice_bb[i].contains(a) || ! lslice_bb[i].contains(b))
+                            continue; // fuori dalla bbox: contains sarebbe falsa comunque
+                        ok = layer->lslices[i].contains(l);
+                    }
+                    link_memo.emplace(key, ok);
+                    return ok;
+                };
                 params.stats           = &lstat;
                 // A rib standing on nothing is legal if a foundation buttress can be grown
                 // for it on the layers below (dry-run here, materialized after acceptance).
                 params.can_found       = [layer, w = width](const Point &a, const Point &b) {
+                    RibProf::Scope rib_scope(RibProf::phCanFound);
                     return build_rib_buttress(layer, a, b, w, false);
                 };
                 // Column memory is PER ISLAND: only links near this island's loops feed the
@@ -886,8 +1744,16 @@ void PrintObject::generate_wall_ribs()
                         island_prev.emplace_back(link);
                 WallRibMerge        merge;
                 std::vector<size_t> unmerged;
-                if (plan_wall_ribs(loops, params,
-                                   island_prev.empty() ? nullptr : &island_prev, merge, unmerged)) {
+                static const bool rib_dbg = ::getenv("GINGER_RIBS_DEBUG") != nullptr;
+                if (rib_dbg)
+                    std::fprintf(stderr, "[RIBDBG] z=%.2f island loops=%zu prev_links=%zu plan start\n", layer->print_z, loops.size(), island_prev.size());
+                RibProf::Scope *rib_plan_scope = RibProf::enabled() ? new RibProf::Scope(RibProf::phPlan) : nullptr;
+                const bool planned = plan_wall_ribs(loops, params,
+                                                    island_prev.empty() ? nullptr : &island_prev, merge, unmerged);
+                delete rib_plan_scope;
+                if (rib_dbg)
+                    std::fprintf(stderr, "[RIBDBG] z=%.2f plan done ok=%d founded=%zu\n", layer->print_z, int(planned), merge.founded_links.size());
+                if (planned) {
                     // Materialize the foundation buttresses FIRST: only a fully grounded
                     // plan may be accepted. The dry-run and the grow pass share the same
                     // predicates, but earlier links of this very island mutate the lower
@@ -898,13 +1764,14 @@ void PrintObject::generate_wall_ribs()
                     // descent, they are self-standing wall excursions - harmless extra
                     // bead on pellet.
                     bool founded_ok = true;
+                    RibProf::Scope rib_scope(RibProf::phFound);
                     for (const auto &link : merge.founded_links)
                         if (! build_rib_buttress(layer, link.first, link.second, width, true)) {
                             founded_ok = false;
                             break;
                         }
                     if (! founded_ok) {
-                        BOOST_LOG_TRIVIAL(warning) << "single_path_wall_ribs: foundation buttress failed to"
+                        BOOST_LOG_TRIVIAL(warning) << "wall_ribs: foundation buttress failed to"
                             " materialize at z=" << layer->print_z << " - dropping the island's rib plan"
                             " (its loops print unmerged this layer)";
                     } else {
@@ -923,6 +1790,7 @@ void PrintObject::generate_wall_ribs()
             }
         }
         if (! carve.empty()) {
+            RibProf::Scope rib_scope(RibProf::phCarve);
             // Carve the rib footprints out of every region's fill surfaces of this layer
             // (the shrunk variant: the full corridors stay in the plan for column support).
             for (LayerRegion *layerm : layer->regions()) {
@@ -982,7 +1850,44 @@ void PrintObject::infill()
         const auto& adaptive_fill_octree = this->m_adaptive_fill_octrees.first;
         const auto& support_fill_octree = this->m_adaptive_fill_octrees.second;
 
-        BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - start";
+        // Ginger: con connect_infill i layer si riempiono IN FILA.
+        // Il connettore sceglie una delle due meta' del contorno e, a pari costo, puo' ribaltarsi
+        // da un layer all'altro: il cordolo salta da un muro all'altro di un'appendice e il layer
+        // sopra ci stampa sul vuoto (misurato sullo stool: 2 transizioni, 0.59 m di plastica stesa
+        // nel niente). L'unico modo per non ribaltarsi e' guardare cosa ha coperto il layer sotto
+        // (FillParams::prev_cover), e per guardarlo bisogna che sia gia' stato riempito. Costa il
+        // parallelismo di questa fase, che sul connettore vale 1.7 s di CPU su 277 layer.
+        bool sequential_fill = false;
+        for (size_t ri = 0; ri < this->num_printing_regions(); ++ ri)
+            // Ginger (2026-09-19): e' l'isteresi dei raccordi a legare un layer al precedente, e
+            // l'isteresi appartiene alla connessione del riempimento, non alla pianificazione del
+            // percorso. Con connect_infill spento i layer tornano a riempirsi in parallelo.
+            // 2026-09-28: sulla connessione EFFETTIVA dello sparse (col lightning a ml != 2 non c'e').
+            if (const PrintRegionConfig &rc = this->printing_region(ri).config();
+                rc.connect_infill && infill_pattern_can_connect(rc.sparse_infill_pattern.value, rc.fill_multiline.value)) {
+                sequential_fill = true;
+                break;
+            }
+        // Sonda di misura (2026-09-03): GINGER_SP_PARALLEL_FILL=1 torna al riempimento parallelo
+        // (senza isteresi) per pesare quanto costa la sequenzialita'; GINGER_SP_PROFILE stampa il tempo.
+        if (::getenv("GINGER_SP_PARALLEL_FILL") != nullptr)
+            sequential_fill = false;
+        // isteresi dei raccordi della fusione: si riparte da zero a ogni oggetto, e solo coi layer in fila
+        single_path_splice_start_object(sequential_fill);
+        // ...e dopo l'infill (supporti, stiratura) nessuna isteresi, anche se il riempimento si interrompe
+        // (annullato): bridge_over_infill dello slicing successivo usa gli stessi filler prima di questo punto
+        // e leggerebbe i raccordi dell'ultimo layer riempito qui
+        struct SpliceLinksOff { ~SpliceLinksOff() { single_path_splice_start_object(false); } } splice_links_off;
+        const auto sp_fill_t0 = std::chrono::steady_clock::now();
+        BOOST_LOG_TRIVIAL(debug) << (sequential_fill ? "Filling layers sequentially (single path) - start"
+                                                     : "Filling layers in parallel - start");
+        FillLightning::g_ginger_in_fill_stage = true;
+        if (sequential_fill) {
+            for (size_t layer_idx = 0; layer_idx < m_layers.size(); ++ layer_idx) {
+                m_print->throw_if_canceled();
+                m_layers[layer_idx]->make_fills(adaptive_fill_octree.get(), support_fill_octree.get(), this->m_lightning_generator.get());
+            }
+        } else
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, m_layers.size()),
             [this, &adaptive_fill_octree = adaptive_fill_octree, &support_fill_octree = support_fill_octree](const tbb::blocked_range<size_t>& range) {
@@ -992,8 +1897,14 @@ void PrintObject::infill()
                 }
             }
         );
+        FillLightning::g_ginger_in_fill_stage = false;
         m_print->throw_if_canceled();
+        determinism_probe(this, "11 make_fills");
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - end";
+        if (::getenv("GINGER_SP_PROFILE") != nullptr)
+            std::fprintf(stderr, "[SPTIME] riempimento layer: %.1f s (%s, %zu layer)\n",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - sp_fill_t0).count(),
+                         sequential_fill ? "sequenziale" : "parallelo", m_layers.size());
         /*  we could free memory now, but this would make this step not idempotent
         ### $_->fill_surfaces->clear for map @{$_->regions}, @{$object->layers};
         */
@@ -1114,8 +2025,25 @@ void PrintObject::generate_support_material()
 void PrintObject::estimate_curled_extrusions()
 {
     if (this->set_started(posEstimateCurledExtrusions)) {
+        if (std::getenv("GINGER_SP_PROFILE") != nullptr) {
+            size_t n_over = 0, n_curl = 0;
+            for (const PrintRegion *r : this->print()->m_print_regions) {
+                n_over += r->config().enable_overhang_speed.getBool() ? 1 : 0;
+                n_curl += r->config().slowdown_for_curled_perimeters.getBool() ? 1 : 0;
+            }
+            std::fprintf(stderr, "[CURL] regioni=%zu con_overhang=%zu con_curled=%zu default_region_curled=%d\n",
+                         this->print()->m_print_regions.size(), n_over, n_curl,
+                         int(m_print->default_region_config().slowdown_for_curled_perimeters.getBool()));
+        }
+        // Ginger (2026-09-09): le linee di arricciamento le legge SOLO la frenata sui bordi
+        // arricciati (ExtrusionProcessor::estimate_extrusion_quality, tutto dentro
+        // if (slowdown_for_curled_edges)), e l'unico posto che scrive layer->curled_lines e'
+        // questa stima. Se nessuna regione chiede quella frenata, stimarle e' lavoro buttato:
+        // 1.2 s sul piatto 3, che ha slowdown_for_curled_perimeters = 0.
         if ( std::any_of(this->print()->m_print_regions.begin(), this->print()->m_print_regions.end(),
-                        [](const PrintRegion *region) { return region->config().enable_overhang_speed.getBool(); })) {
+                        [](const PrintRegion *region) { return region->config().enable_overhang_speed.getBool(); }) &&
+             std::any_of(this->print()->m_print_regions.begin(), this->print()->m_print_regions.end(),
+                        [](const PrintRegion *region) { return region->config().slowdown_for_curled_perimeters.getBool(); })) {
 
             // Estimate curling of support material and add it to the malformaition lines of each layer
             float support_flow_width = support_material_flow(this, this->config().layer_height).width();
@@ -1318,6 +2246,8 @@ bool PrintObject::invalidate_state_by_config_options(
     for (const t_config_option_key &opt_key : opt_keys) {
         if (   opt_key == "brim_width"
             || opt_key == "brim_object_gap"
+            || opt_key == "brim_connect"
+            || opt_key == "brim_min_length"
             || opt_key == "brim_type"
             || opt_key == "brim_ears_max_angle"
             || opt_key == "brim_ears_detection_length"
@@ -1355,6 +2285,16 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "seam_gap"
             || opt_key == "role_based_wipe_speed"
             || opt_key == "wipe_on_loops"
+            // Ginger continuous_path_infill_as_wall: the fusion runs inside prepare_infill but it
+            // REWRITES the island's outer loop, which is a posPerimeters product. Invalidating
+            // posPrepareInfill alone re-runs the fill on walls that are still fused from the
+            // previous slice: switching the toggle off left the gorges in place and printed the
+            // tree twice, once as wall and once as infill (measured on the stool: 45.7 m of fused
+            // wall surviving in a "merge off" slice, +194 cm3 / +5.6% material, 83% of the sparse
+            // infill lying within 0.3 mm of a wall bead). Only regenerating the perimeters can
+            // undo it, so both toggles invalidate posPerimeters.
+            || opt_key == "continuous_path_infill_as_wall"
+            || opt_key == "continuous_path_infill_ring_always"
             || opt_key == "wipe_speed") {
             steps.emplace_back(posPerimeters);
         } else if (
@@ -1510,6 +2450,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "bottom_shell_thickness"
             || opt_key == "top_shell_thickness"
             || opt_key == "minimum_sparse_infill_area"
+            || opt_key == "minimum_solid_infill_width"
             || opt_key == "sparse_infill_filament"
             || opt_key == "solid_infill_filament"
             || opt_key == "sparse_infill_line_width"
@@ -1540,7 +2481,11 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "small_area_infill_flow_compensation"
             || opt_key == "lateral_lattice_angle_1"
             || opt_key == "lateral_lattice_angle_2"
-            || opt_key == "infill_overhang_angle") {
+            || opt_key == "infill_overhang_angle"
+            || opt_key == "concentric_even_beads"
+            || opt_key == "concentric_max_bead_width"
+            || opt_key == "concentric_min_hairpin_width"
+            || opt_key == "concentric_band_beads") {
             steps.emplace_back(posInfill);
         } else if (opt_key == "sparse_infill_pattern"
                    || opt_key == "symmetric_infill_y_axis"
@@ -1626,6 +2571,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "overhang_2_4_speed"
             || opt_key == "overhang_3_4_speed"
             || opt_key == "overhang_4_4_speed"
+            || opt_key == "overhang_measured_on"
             || opt_key == "bridge_speed"
             || opt_key == "internal_bridge_speed"
             || opt_key == "outer_wall_speed"
@@ -2591,6 +3537,109 @@ template<typename T> void debug_draw(std::string name, const T& a, const T& b, c
 }
 #endif
 
+// Ginger: un "layer solido" largo uno o due cordoni non e' un pavimento.
+//
+// `discover_horizontal_shells` proietta ogni top verso il basso per `top_shell_layers` layer. Su una
+// parete inclinata quella proiezione cade DI FIANCO al top del layer che la riceve, e la sua larghezza
+// non e' scelta da nessuno: e' lo scarto laterale fra due contorni consecutivi, cioe' la pendenza del
+// modello. Misurato su una figura scolpita (plate 2, layer 60-300): 949 macchie di internal solid, di cui
+// 277 non toccano nessun top del proprio layer, e NESSUNA delle 277 supera i due cordoni di larghezza
+// (85 da uno, 192 da due). In mediana coprono il 55% di cio' che dovrebbero sostenere e il 23% poggia a
+// sua volta su reticolo.
+//
+// Con un ugello da 0.4 mm tre layer di guscio sono 0.6 mm e un layer solido e' una superficie continua;
+// con 1.9 mm di cordone sono 2.7 mm e un "layer solido" largo due cordoni e' 3.8 mm di materiale, cioe'
+// una trave, non un piano. La regola originale non e' sbagliata: e' applicata fuori dal suo dominio.
+// Intanto ogni macchia costa un'area separata da raggiungere, e a questa scala un travel sopra materiale
+// gia' posato non e' un difetto estetico ma un rischio di collisione (docs/ginger/DFM.md, fatti 5 e 6).
+//
+// Chi TOCCA un top del proprio layer non va declassato: quello lo assorbe gia' il raggruppamento in
+// group_fills, che riempie l'unione top+solid come una regione sola.
+void PrintObject::demote_narrow_solid_infill()
+{
+    bool any = false;
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id)
+        if (this->printing_region(region_id).config().minimum_solid_infill_width.value > 0.) {
+            any = true;
+            break;
+        }
+    if (! any)
+        return;
+
+    BOOST_LOG_TRIVIAL(info) << "Demoting narrow internal solid infill..." << log_memory_info();
+
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, m_layers.size()),
+        [this](const tbb::blocked_range<size_t> &range) {
+            for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+                m_print->throw_if_canceled();
+                Layer *layer = m_layers[idx_layer];
+                // I top di TUTTO il layer: una fascia che ne tocca uno non e' un'area separata, la
+                // assorbe il riempimento del top. Presi da tutte le regioni, il contatto e' spaziale.
+                Polygons tops;
+                for (const LayerRegion *lr : layer->regions())
+                    for (const Surface &surface : lr->fill_surfaces.surfaces)
+                        if (surface.surface_type == stTop)
+                            polygons_append(tops, to_polygons(surface.expolygon));
+                for (LayerRegion *layerm : layer->regions()) {
+                    const PrintRegionConfig &region_config = layerm->region().config();
+                    // La soglia e' un numero di cordoni: la percentuale si risolve sulla larghezza VERA
+                    // del cordone di solid infill, non sul diametro ugello (stesso schema di
+                    // min_width_top_surface, PerimeterGenerator.cpp).
+                    const double max_width = region_config.minimum_solid_infill_width.get_abs_value(
+                        layerm->flow(frSolidInfill).width());
+                    if (max_width <= 0.)
+                        continue;
+                    // Un'erosione di mezza soglia non lascia niente <=> la regione e' ovunque piu'
+                    // stretta della soglia.
+                    const float erosion = float(scale_(0.5 * max_width));
+                    // Contatto col top: un interasse, cioe' due cordoni affiancati si toccano.
+                    const float touch   = float(layerm->flow(frSolidInfill).scaled_spacing());
+                    // Diagnostica (GINGER_DEMOTE_DEBUG=1): la soglia e' stata tarata sulle componenti
+                    // connesse dell'ESTRUSO nel G-code, ma qui si valutano le ExPolygon delle fill
+                    // surfaces, che sono un'altra popolazione: un nastro che serpeggia intorno all'isola
+                    // e' UNA ExPolygon, e se e' larga piu' della soglia anche in un solo punto l'erosione
+                    // non la annulla e la regola la salta per intero. Questi contatori dicono se e'
+                    // questo che sta succedendo, e l'istogramma dice quanto sono larghe davvero.
+                    static const bool dbg = ::getenv("GINGER_DEMOTE_DEBUG") != nullptr;
+                    int n_solid = 0, n_wide = 0, n_touch = 0, n_demoted = 0;
+                    int w_hist[6] = {0, 0, 0, 0, 0, 0}; // <=0.5, 1, 1.5, 2, 3 cordoni, oltre
+                    const double bead = layerm->flow(frSolidInfill).width();
+                    for (Surface &surface : layerm->fill_surfaces.surfaces) {
+                        if (surface.surface_type != stInternalSolid)
+                            continue;
+                        ++ n_solid;
+                        if (dbg) {
+                            static const double mult[5] = { 0.5, 1.0, 1.5, 2.0, 3.0 };
+                            int b = 5;
+                            for (int k = 0; k < 5; ++ k)
+                                if (offset_ex(surface.expolygon, - float(scale_(0.5 * mult[k] * bead))).empty()) { b = k; break; }
+                            ++ w_hist[b];
+                        }
+                        if (! offset_ex(surface.expolygon, - erosion).empty()) {
+                            ++ n_wide;
+                            continue; // abbastanza larga da fare da pavimento
+                        }
+                        if (! tops.empty() &&
+                            ! intersection(to_polygons(offset_ex(surface.expolygon, touch)), tops).empty()) {
+                            ++ n_touch;
+                            continue; // attaccata a un top: la assorbe group_fills
+                        }
+                        surface.surface_type = stInternal;
+                        ++ n_demoted;
+                    }
+                    if (dbg && n_solid > 0) {
+                        printf("GINGER_DEMOTE layer=%d solid=%d larghe=%d attaccate=%d DECLASSATE=%d "
+                               "larghezza[<=0.5 1 1.5 2 3 oltre]=[%d %d %d %d %d %d] cordone=%.2fmm soglia=%.2fmm\n",
+                               int(idx_layer), n_solid, n_wide, n_touch, n_demoted,
+                               w_hist[0], w_hist[1], w_hist[2], w_hist[3], w_hist[4], w_hist[5],
+                               bead, max_width);
+                        fflush(stdout);
+                    }
+                }
+            }
+        });
+}
+
 // This method applies bridge flow to the first internal solid layer above sparse infill.
 void PrintObject::bridge_over_infill()
 {
@@ -2628,7 +3677,17 @@ void PrintObject::bridge_over_infill()
 
     // SECTION to gather and filter surfaces for expanding, and then cluster them by layer
     {
-        tbb::concurrent_vector<CandidateSurface> candidate_surfaces;
+        // Ginger: gathered per layer, NOT into one shared concurrent_vector. A concurrent_vector's
+        // element order is the thread interleaving order, and that order survives into the presort
+        // below, whose comparator looks at the bounding box MIN only - so two candidates sharing a
+        // corner tie, and std::sort resolves the tie by input order. The winner then takes the
+        // anchoring sparse infill lines the loser needed (that competition is the whole reason the
+        // presort exists, see its comment), so a coin flip decided by the scheduler changes the
+        // bridge. Measured on the stool: five identical slices produced two distinct G-codes,
+        // differing on layers 3-14 only - the bridge moves at layer 14, the Lightning trees carry it
+        // down to the bottom, and with the wall fusion on the difference lands in the wall itself.
+        // Each layer writes only its own slot, so there is nothing to share and nothing to order.
+        std::vector<std::vector<CandidateSurface>> candidate_surfaces(this->layers().size());
         tbb::parallel_for(tbb::blocked_range<size_t>(0, this->layers().size()), [po = static_cast<const PrintObject *>(this), &candidate_surfaces, has_lightning_infill](tbb::blocked_range<size_t> r) {
             PRINT_OBJECT_TIME_LIMIT_MILLIS(PRINT_OBJECT_TIME_LIMIT_DEFAULT);
             for (size_t lidx = r.begin(); lidx < r.end(); lidx++) {
@@ -2677,7 +3736,7 @@ void PrintObject::bridge_over_infill()
                         if (po->config().dont_filter_internal_bridges.value == ibfNofilter){
                             // expand the unsupported area by 4x spacing to trigger internal bridging
                             unsupported = expand(unsupported, 4 * spacing);
-                            candidate_surfaces.push_back(CandidateSurface(s, lidx, unsupported, region, 0));
+                            candidate_surfaces[lidx].push_back(CandidateSurface(s, lidx, unsupported, region, 0));
                         }else{
                             // The following flag marks those surfaces, which overlap with unuspported area, but at least part of them is supported.
                             // These regions can be filtered by area, because they for sure are touching solids on lower layers, and it does not make sense to bridge their tiny overhangs
@@ -2692,7 +3751,7 @@ void PrintObject::bridge_over_infill()
                                     }
                                 }
                                 worth_bridging = intersection(closing(worth_bridging, float(SCALED_EPSILON)), s->expolygon);
-                                candidate_surfaces.push_back(CandidateSurface(s, lidx, worth_bridging, region, 0));
+                                candidate_surfaces[lidx].push_back(CandidateSurface(s, lidx, worth_bridging, region, 0));
                                 
 #ifdef DEBUG_BRIDGE_OVER_INFILL
                                 debug_draw(std::to_string(lidx) + "_candidate_surface_" + std::to_string(area(s->expolygon)),
@@ -2712,9 +3771,9 @@ void PrintObject::bridge_over_infill()
             }
         });
 
-        for (const CandidateSurface &c : candidate_surfaces) {
-            surfaces_by_layer[c.layer_index].push_back(c);
-        }
+        for (size_t lidx = 0; lidx < candidate_surfaces.size(); ++ lidx)
+            for (const CandidateSurface &c : candidate_surfaces[lidx])
+                surfaces_by_layer[c.layer_index].push_back(c);
     }
 
     // LIGHTNING INFILL SECTION - If lightning infill is used somewhere, we check the areas that are going to be bridges, and those that rely on the 
@@ -2729,8 +3788,29 @@ void PrintObject::bridge_over_infill()
             backup_surfaces[lidx] = {};
         }
 
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, this->layers().size()), [po = this, &backup_surfaces,
+        // Ginger (2026-10-14, test notturno): DUE passate. Nell'unica passata originale il thread del layer L leggeva lo
+        // sparse del layer SOTTO mentre il thread di quel layer lo spostava nel backup, lo ricopiava, lo svuotava e lo
+        // riscriveva qui sotto: gara fra thread (codice upstream). Su figure_production dava crash 0xC0000005 (~1 su 25),
+        // abort "vector too long" sotto carico e G-code diverso da un run all'altro (piatto 1: 9 G-code diversi su 30).
+        // Ora la prima passata, di sola lettura, raccoglie per ogni layer lo sparse lightning del layer sotto dallo stato
+        // ORIGINALE; la seconda modifica e ogni layer tocca solo le sue regioni.
+        std::vector<Polygons> lower_lightning_fill(this->layer_count());
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, this->layers().size()), [po = this, &lower_lightning_fill,
                                                                                  &surfaces_by_layer](tbb::blocked_range<size_t> r) {
+            for (size_t lidx = r.begin(); lidx < r.end(); lidx++) {
+                if (surfaces_by_layer.find(lidx) == surfaces_by_layer.end())
+                    continue;
+                const Layer *lower_layer = po->get_layer(lidx)->lower_layer;
+                if (lower_layer == nullptr)
+                    continue;
+                for (const LayerRegion *region : lower_layer->regions())
+                    if (region->region().config().sparse_infill_pattern == ipLightning)
+                        polygons_append(lower_lightning_fill[lidx], to_polygons(region->fill_surfaces.filter_by_type(stInternal)));
+            }
+        });
+
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, this->layers().size()), [po = this, &backup_surfaces,
+                                                                                 &surfaces_by_layer, &lower_lightning_fill](tbb::blocked_range<size_t> r) {
             PRINT_OBJECT_TIME_LIMIT_MILLIS(PRINT_OBJECT_TIME_LIMIT_DEFAULT);
             for (size_t lidx = r.begin(); lidx < r.end(); lidx++) {
                 if (surfaces_by_layer.find(lidx) == surfaces_by_layer.end())
@@ -2741,15 +3821,7 @@ void PrintObject::bridge_over_infill()
                 if (lower_layer == nullptr)
                     continue;
 
-                Polygons lightning_fill;
-                for (const LayerRegion *region : lower_layer->regions()) {
-                    if (region->region().config().sparse_infill_pattern == ipLightning) {
-                        Polygons lf = to_polygons(region->fill_surfaces.filter_by_type(stInternal));
-                        lightning_fill.insert(lightning_fill.end(), lf.begin(), lf.end());
-                    }
-                }
-
-                if (lightning_fill.empty())
+                if (lower_lightning_fill[lidx].empty())
                     continue;
 
                 for (LayerRegion *region : layer->regions()) {
@@ -2766,7 +3838,7 @@ void PrintObject::bridge_over_infill()
                     if (sparse_infill.empty()) {
                         break;
                     }
-                    for (const auto &surface : surfaces_by_layer[lidx]) {
+                    for (const auto &surface : surfaces_by_layer.at(lidx)) {
                         if (surface.region != region)
                             continue;
                         ExPolygons expansion = intersection_ex(sparse_infill, expand(surface.new_polys, scaled<float>(3.0)));

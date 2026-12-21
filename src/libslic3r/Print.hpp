@@ -514,12 +514,20 @@ private:
     void discover_vertical_shells();
     void bridge_over_infill();
     void clip_fill_surfaces();
+    // Ginger: un solid piu' stretto della soglia e non attaccato a un top del proprio layer
+    // non e' un pavimento, e' un cordolo: torna sparse (minimum_solid_infill_width).
+    void demote_narrow_solid_infill();
     void discover_horizontal_shells();
     void combine_infill();
-    // Ginger single_path_wall_ribs: plan the per-layer wall rib merges (sequential bottom-up so
+    // Ginger wall_ribs: plan the per-layer wall rib merges (sequential bottom-up so
     // each rib column is anchored to the previous layer = self-standing) and subtract the rib
     // corridors from the fill surfaces so no infill/top/bottom is extruded across the ribs.
     void generate_wall_ribs();
+    // Ginger continuous_path_infill_as_wall: the outer wall loop takes over the Lightning branches
+    // (it detours around each one instead of being anchored against). Runs inside prepare_infill,
+    // after the trees exist and before the rib planner, so the fused loop is just another wall loop
+    // to everything downstream. See src/libslic3r/WallFusion.hpp.
+    void fuse_lightning_into_walls();
     void _generate_support_material();
     std::pair<FillAdaptive::OctreePtr, FillAdaptive::OctreePtr> prepare_adaptive_infill_data(
         const std::vector<std::pair<const Surface*, float>>& surfaces_w_bottom_z) const;
@@ -960,6 +968,8 @@ public:
     int get_modified_count() const {return m_modified_count;}
     //BBS: add status for whether support used
     bool is_support_used() const {return m_support_used;}
+    // Ginger: settings forced by the pellet screw law at the last apply ("key old -> new"), written in the G-code header.
+    const std::vector<std::string> &screw_law_takeover() const { return m_screw_law_takeover; }
     std::string get_conflict_string() const
     {
         std::string result;
@@ -1061,6 +1071,7 @@ private:
     // Estimated print time, filament consumed.
     PrintStatistics                         m_print_statistics;
     bool                                    m_support_used {false};
+    std::vector<std::string>                m_screw_law_takeover;
 
     //BBS: plate's origin
     Vec3d   m_origin;

@@ -1,3 +1,5 @@
+#include <oneapi/tbb/blocked_range.h>
+#include <oneapi/tbb/parallel_for.h>
 #include <assert.h>
 #include <stdio.h>
 #include <memory>
@@ -19,8 +21,36 @@
 #include "FillTpmsFK.hpp"
 #include "FillConcentric.hpp"
 #include "libslic3r.h"
+#include <chrono>
+#include <mutex>
+#include <map>
+
+namespace {
+// GINGER_SP_PROFILE=1: tempo di riempimento per (ruolo, pattern) su tutti i layer, stampato a fine
+// processo ([SPFILL]). Serve a capire cosa pesa dentro "Generating infill toolpath".
+struct FillPatternProfile {
+    std::mutex mtx;
+    std::map<std::string, std::pair<double, size_t>> acc;
+    static bool enabled() { static const bool on = std::getenv("GINGER_SP_PROFILE") != nullptr; return on; }
+    static FillPatternProfile &get() {
+        static FillPatternProfile p;
+        static const bool reg = [] { std::atexit(&FillPatternProfile::dump); return true; }();
+        (void)reg;
+        return p;
+    }
+    static void dump() {
+        FillPatternProfile &p = get();
+        std::fprintf(stderr, "[SPFILL] ============ riempimento per ruolo/pattern ============\n");
+        for (const auto &kv : p.acc)
+            std::fprintf(stderr, "[SPFILL] %-40s %9.3f s  (%zu superfici)\n", kv.first.c_str(), kv.second.first, kv.second.second);
+    }
+    void add(const std::string &key, double sec) { std::lock_guard<std::mutex> lk(mtx); auto &e = acc[key]; e.first += sec; ++ e.second; }
+};
+} // namespace
 
 namespace Slic3r {
+
+void single_path_splice_begin_layer(long layer_id); // FillBase.cpp
 
 // Calculate infill rotation angle (in radians) for a given layer from a rotation template.
 // Grammar subset handled (rotation only):
@@ -240,6 +270,8 @@ struct SurfaceFillParams
     int   multiline = 1;
     // Connect infill lines along the inner wall into a single continuous path (Cura-style).
     bool  connect_polygons = false;
+    // Ginger surface_start_at_wall (FillParams::start_at_wall).
+    bool  start_at_wall = false;
     // Don't adjust spacing to fill the space evenly.
 //    bool        	dont_adjust = false;
     // Length of the infill anchor along the perimeter line.
@@ -290,6 +322,7 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL(density);
 		RETURN_COMPARE_NON_EQUAL(multiline);
 		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, connect_polygons);
+		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, start_at_wall);
 //		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, dont_adjust);
 		RETURN_COMPARE_NON_EQUAL(anchor_length);
 		RETURN_COMPARE_NON_EQUAL(anchor_length_max);
@@ -322,6 +355,7 @@ struct SurfaceFillParams
 				this->density   		== rhs.density   		&&
 				this->multiline             == rhs.multiline    &&
 				this->connect_polygons      == rhs.connect_polygons &&
+				this->start_at_wall         == rhs.start_at_wall &&
 //				this->dont_adjust   	== rhs.dont_adjust 		&&
 				this->anchor_length  	== rhs.anchor_length    &&
 				this->anchor_length_max == rhs.anchor_length_max &&
@@ -902,22 +936,24 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 }
                 // Orca: apply fill multiline only for sparse infill
                 params.multiline = params.extrusion_role == erInternalInfill ? int(region_config.fill_multiline) : 1;
-                // Connect infill lines into a single path (Cura-style) under single_path_mode. single_path_mode
-                // is now a print-wide toggle (it also drives the wall / inter-island seam in GCode.cpp), so the
-                // SPARSE infill is only connected when its pattern is line-based (the connector joins straight
-                // scanlines along the inner wall - it can't handle curved / 3D patterns like Gyroid, Honeycomb,
-                // Concentric, TPMS, ...). Solid / top / bottom keep the flag as groundwork (they still print
-                // monotonic; the dense single-path / BCD step is future work - see FillRectilinear).
-                auto connectable_pattern = [](InfillPattern p) {
-                    return p == ipRectilinear || p == ipAlignedRectilinear || p == ipGrid || p == ipTriangles ||
-                           p == ipStars || p == ipCubic || p == ipQuarterCubic || p == ipZigZag ||
-                           p == ipCrossZag || p == ipLockedZag || p == ipLightning;
-                };
-                params.connect_polygons = bool(region_config.single_path_mode) &&
-                    ((params.extrusion_role == erInternalInfill && connectable_pattern(region_config.sparse_infill_pattern.value)) ||
-                     params.extrusion_role == erSolidInfill ||
-                     params.extrusion_role == erTopSolidInfill ||
-                     params.extrusion_role == erBottomSurface);
+                // Connect infill lines into a single path (Cura-style) under connect_infill. The SPARSE infill is
+                // only connected when its pattern is line-based (the connector joins straight scanlines along the
+                // inner wall - it can't handle curved / 3D patterns like Gyroid, Honeycomb, Concentric, TPMS, ...).
+                // Solid / top / bottom get the flag too: concentric patches come out as closed fused rings
+                // (FillConcentric), the monotonic ones still print as before.
+                // Ginger (2026-09-19): la lista dei pattern connettibili e' in PrintConfig
+                // (infill_pattern_can_connect), una sola, condivisa con la GUI che su quella spegne
+                // il campo. Il gate e' connect_infill, non piu' il modo: connettere il riempimento e
+                // pianificare il percorso del layer sono due cose indipendenti.
+                // 2026-09-28: anche fill_multiline (params.multiline, appena sopra): il lightning solo a 2.
+                // 2026-10-02: ogni superficie con la sua opzione - lo sparse connect_infill, top e solido
+                // interno connect_top_surface, bottom connect_bottom_surface (i ponti mai, come prima).
+                params.connect_polygons =
+                    (params.extrusion_role == erInternalInfill && bool(region_config.connect_infill) &&
+                     infill_pattern_can_connect(region_config.sparse_infill_pattern.value, params.multiline)) ||
+                    ((params.extrusion_role == erSolidInfill || params.extrusion_role == erTopSolidInfill) &&
+                     bool(region_config.connect_top_surface)) ||
+                    (params.extrusion_role == erBottomSurface && bool(region_config.connect_bottom_surface));
 
                 if (params.extrusion_role == erInternalInfill) {
                     params.angle = calculate_infill_rotation_angle(layer.object(), layer.id(), region_config.infill_direction.value,
@@ -943,6 +979,18 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 					layerm.bridging_flow(extrusion_role, is_thick_bridge) :
 					layerm.flow(extrusion_role, (surface.thickness == -1) ? layer.height : surface.thickness);
 				// record speed params
+                // Ginger (2026-09-05): `params` e' UNA sola variabile riusata a ogni iterazione del
+                // loop sulle superfici, e questo blocco assegna solo il campo velocita' pertinente al
+                // ruolo corrente: gli altri due restano con il valore ereditato dalla superficie
+                // precedente. Ma `SurfaceFillParams::operator==` li confronta tutti e tre, quindi due
+                // superfici identiche finiscono in SurfaceFill diverse solo perche' sono state
+                // visitate dopo superfici di ruolo diverso - un raggruppamento che dipende dall'ordine
+                // di visita. Diagnosticato con GINGER_TOPMERGE_DEBUG: 1 009 layer su 1 159 avevano due
+                // fill col ruolo top separate unicamente da `sparse_infill_speed` ereditato.
+                // Azzerare prima di assegnare rende il raggruppamento deterministico.
+                params.sparse_infill_speed = 0.f;
+                params.top_surface_speed   = 0.f;
+                params.solid_infill_speed  = 0.f;
                 if (!params.bridge) {
                     if (params.extrusion_role == erInternalInfill)
                         params.sparse_infill_speed = region_config.sparse_infill_speed;
@@ -951,6 +999,61 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                     } else if (params.extrusion_role == erSolidInfill)
                         params.solid_infill_speed = region_config.internal_solid_infill_speed;
                 }
+
+                // Ginger: con un ugello sopra il millimetro il TOP e
+                // l'INTERNAL SOLID sono lo stesso cordone. La distinzione viene dall'FDM da scrivania -
+                // esiste perche' un ugello da 0.4 puo' posare una pelle piu' fine e piu' lenta - e qui
+                // non la sfrutta nessuno, ma la si paga lo stesso: `extrusion_role` fa parte della
+                // chiave di raggruppamento (operator== / operator< qui sopra), quindi due regioni
+                // CONTIGUE con il medesimo identico riempimento finiscono in due SurfaceFill diverse,
+                // vengono riempite separatamente, e la testa deve viaggiare dall'una all'altra.
+                // Misurato su figure_production plate 2: 3 221 salti / 105 m su quel confine, e
+                // riempire l'unione da zero taglia del 22% i pezzi emessi. A questa scala un salto
+                // sopra materiale gia' posato non e' un difetto estetico ma un rischio di collisione
+                // (DFM fatti 5 e 6), quindi contano i pezzi, non i millimetri.
+                //
+                // Promuovi SOLO quando la promozione e' un no-op sulla macchina: stesso pattern,
+                // densita', flow, rapporto di flusso, velocita' e accelerazione. Se anche uno solo
+                // differisce i due ruoli stampano davvero in modo diverso e la distinzione deve
+                // sopravvivere (un profilo FDM con top piu' fine e piu' lento cade qui e non cambia).
+                if (params.extrusion_role == erSolidInfill && ! params.bridge) {
+                    const double layer_thickness = (surface.thickness == -1) ? layer.height : surface.thickness;
+                    const bool same_bead =
+                        region_config.internal_solid_infill_pattern.value == region_config.top_surface_pattern.value &&
+                        region_config.top_surface_density.value >= 100. &&
+                        layerm.flow(frTopSolidInfill, layer_thickness) == params.flow;
+                    const bool same_dynamics =
+                        region_config.top_surface_speed.value == region_config.internal_solid_infill_speed.value &&
+                        region_config.top_solid_infill_flow_ratio.value == 1. &&
+                        object_config.top_surface_acceleration.value ==
+                            object_config.internal_solid_infill_acceleration.get_abs_value(object_config.default_acceleration.value);
+                    // Ginger ("un accoppiamento che il cliente finale non trovera'
+                    // mai"): la promozione condizionata sopra scatta solo se il profilo ha, per caso, top e
+                    // solido interno identici; con i default di Orca (top monotonic, solido rectilinear,
+                    // velocita' diverse) non scatta mai e il continuous path paga il salto fra le due
+                    // feature senza che nessuna interfaccia lo dica (knee: 44 -> 31 m allineando i
+                    // pattern). In continuous path il solido interno EREDITA dal top: pattern, flusso e,
+                    // tramite il ruolo, velocita' e accelerazione. Il solido interno e' invisibile, il
+                    // cordone e' lo stesso, il top e' la superficie che detta le regole. In GUI i campi del
+                    // solido interno sono disabilitati (ConfigManipulation.cpp).
+                    // Ginger (2026-09-19): opzione sua (solid_infill_as_top), non piu' il modo.
+                    const bool inherit_from_top = region_config.solid_infill_as_top.value;
+                    if (inherit_from_top || (same_bead && same_dynamics)) {
+                        if (inherit_from_top && ! same_bead) {
+                            params.pattern = region_config.top_surface_pattern.value;
+                            params.density = 100.f;
+                            params.flow    = layerm.flow(frTopSolidInfill, layer_thickness);
+                        }
+                        params.extrusion_role     = erTopSolidInfill;
+                        params.top_surface_speed  = region_config.top_surface_speed;
+                        params.solid_infill_speed = 0.f;
+                    }
+                }
+                // Ginger: decided on the final pattern, so the flag never splits surface groups whose
+                // pattern it does not act on.
+                params.start_at_wall = region_config.surface_start_at_wall.value && surface.is_solid() && ! is_bridge &&
+                    (params.pattern == ipConcentric || params.pattern == ipArchimedeanChords);
+
 				// Calculate flow spacing for infill pattern generation.
 		        if (surface.is_solid() || is_bridge) {
 		            params.spacing = params.flow.spacing();
@@ -1032,6 +1135,19 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 	        }
 	}
 
+	// Ginger diagnostica (GINGER_TOPMERGE_DEBUG=1): il riempimento gira per ExPolygon, quindi due
+	// aree diventano UN riempimento solo se prima diventano UNA ExPolygon, e l'unico posto dove puo'
+	// succedere e' il blocco di unione qui sotto. Stampa quante SurfaceFill portano il ruolo top
+	// (1 = top e solid sono davvero raggruppati insieme; 2+ = un campo dei params differisce ancora)
+	// e quante ExPolygon ha ciascuna prima e dopo l'unione (numero invariato = le regioni non si
+	// toccano). Le due domande insieme dicono quale delle due ipotesi e' vera.
+	static const bool topmerge_debug = ::getenv("GINGER_TOPMERGE_DEBUG") != nullptr;
+	std::vector<size_t> topmerge_before;
+	if (topmerge_debug)
+		for (const SurfaceFill &fill : surface_fills)
+			if (fill.params.extrusion_role == erTopSolidInfill)
+				topmerge_before.emplace_back(fill.expolygons.size());
+
 	{
 		Polygons all_polygons;
 		for (SurfaceFill &fill : surface_fills)
@@ -1040,11 +1156,60 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 					Polygons polys = to_polygons(std::move(fill.expolygons));
 		            // Make a union of polygons, use a safety offset, subtract the preceding polygons.
 				    // Bridges are processed first (see SurfaceFill::operator<())
-		            fill.expolygons = all_polygons.empty() ? union_safety_offset_ex(polys) : diff_ex(polys, all_polygons, ApplySafetyOffset::Yes);
+		            // Ginger (2026-10-10, sedile): anche i riempimenti dopo il primo saldano le loro superfici che si toccano
+		            // (union_safety_offset) prima della differenza. Senza, la saldatura dipendeva dall'ORDINE dei pattern:
+		            // col lightning prima del concentrico il top non veniva mai saldato, e top e solido-come-top che
+		            // condividono un bordo (sedile z 615.6: 10 mm) restavano due ExPolygon riempiti e fusi separatamente.
+		            fill.expolygons = all_polygons.empty() ? union_safety_offset_ex(polys) : diff_ex(union_safety_offset(polys), all_polygons, ApplySafetyOffset::Yes);
 					append(all_polygons, std::move(polys));
 				} else if (&fill != &surface_fills.back())
 					append(all_polygons, to_polygons(fill.expolygons));
 	        }
+	}
+
+	if (topmerge_debug) {
+		std::string line = "GINGER_TOPMERGE layer=" + std::to_string(layer.id()) +
+		                   " fill_totali=" + std::to_string(surface_fills.size()) +
+		                   " fill_con_ruolo_top=" + std::to_string(topmerge_before.size()) + " expoly[";
+		size_t k = 0;
+		for (const SurfaceFill &fill : surface_fills)
+			if (fill.params.extrusion_role == erTopSolidInfill) {
+				line += (k ? " " : "") + std::to_string(topmerge_before[k]) + "->" + std::to_string(fill.expolygons.size());
+				++ k;
+			}
+		line += "]";
+		// Quando le fill col ruolo top sono piu' di una, dice QUALE campo di SurfaceFillParams le
+		// tiene separate: e' l'unica cosa che impedisce all'unione qui sopra di fonderle.
+		const SurfaceFillParams *first_top = nullptr;
+		for (const SurfaceFill &fill : surface_fills)
+			if (fill.params.extrusion_role == erTopSolidInfill) {
+				if (first_top == nullptr) { first_top = &fill.params; continue; }
+				const SurfaceFillParams &a = *first_top, &b = fill.params;
+				line += " diff:";
+				if (a.extruder            != b.extruder)            line += " extruder";
+				if (a.pattern             != b.pattern)             line += " pattern";
+				if (a.spacing             != b.spacing)             line += " spacing(" + std::to_string(a.spacing) + "/" + std::to_string(b.spacing) + ")";
+				if (a.overlap             != b.overlap)             line += " overlap";
+				if (a.angle               != b.angle)               line += " angle(" + std::to_string(a.angle) + "/" + std::to_string(b.angle) + ")";
+				if (a.is_using_template_angle != b.is_using_template_angle) line += " tmpl_angle";
+				if (a.bridge              != b.bridge)              line += " bridge";
+				if (a.bridge_angle        != b.bridge_angle)        line += " bridge_angle(" + std::to_string(a.bridge_angle) + "/" + std::to_string(b.bridge_angle) + ")";
+				if (a.density             != b.density)             line += " density(" + std::to_string(a.density) + "/" + std::to_string(b.density) + ")";
+				if (a.multiline           != b.multiline)           line += " multiline";
+				if (a.connect_polygons    != b.connect_polygons)    line += " connect_polygons";
+				if (a.anchor_length       != b.anchor_length)       line += " anchor_length";
+				if (a.anchor_length_max   != b.anchor_length_max)   line += " anchor_length_max";
+				if (!(a.flow == b.flow))                            line += " FLOW(w" + std::to_string(a.flow.width()) + "h" + std::to_string(a.flow.height()) + "/w" + std::to_string(b.flow.width()) + "h" + std::to_string(b.flow.height()) + ")";
+				if (a.sparse_infill_speed != b.sparse_infill_speed) line += " sparse_speed";
+				if (a.top_surface_speed   != b.top_surface_speed)   line += " top_speed(" + std::to_string(a.top_surface_speed) + "/" + std::to_string(b.top_surface_speed) + ")";
+				if (a.solid_infill_speed  != b.solid_infill_speed)  line += " solid_speed(" + std::to_string(a.solid_infill_speed) + "/" + std::to_string(b.solid_infill_speed) + ")";
+				if (a.infill_overhang_angle != b.infill_overhang_angle) line += " overhang_angle";
+				if (a.lateral_lattice_angle_1 != b.lateral_lattice_angle_1 || a.lateral_lattice_angle_2 != b.lateral_lattice_angle_2) line += " lattice";
+				if (a.infill_lock_depth   != b.infill_lock_depth || a.skin_infill_depth != b.skin_infill_depth) line += " lock_depth";
+				break;
+			}
+		printf("%s\n", line.c_str());
+		fflush(stdout);
 	}
 
     // we need to detect any narrow surfaces that might collapse
@@ -1193,6 +1358,9 @@ void export_group_fills_to_svg(const char *path, const std::vector<SurfaceFill> 
 // friend to Layer
 void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree, FillLightning::Generator* lightning_generator)
 {
+	// Ginger: i raccordi della fusione registrati dal layer precedente diventano il "layer sotto" di questo, una volta
+	// sola e PRIMA del riempimento parallelo delle superfici (FillBase.cpp, single_path_splice_begin_layer).
+	single_path_splice_begin_layer(long(this->id()));
 	for (LayerRegion *layerm : m_regions)
 		layerm->fills.clear();
 
@@ -1212,7 +1380,16 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 	}
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
-    for (SurfaceFill &surface_fill : surface_fills) {
+    // Ginger (2026-09-10): le superfici di UN layer si riempiono in parallelo. I layer restano in
+    // fila (l'isteresi dei raccordi e prev_cover guardano il layer sotto, che dev'essere finito),
+    // ma dentro un layer le superfici non si parlano: prev_cover viene dal layer sotto, i raccordi
+    // scelti si accodano a un insieme il cui ordine non conta, e ogni superficie scrive nel proprio
+    // buffer. Le estrusioni si accodano alla regione DOPO, nell'ordine originale, cosi' l'ordine di
+    // stampa non cambia di una virgola.
+    std::vector<ExtrusionEntitiesPtr> fill_out(surface_fills.size());
+    auto fill_one = [&](size_t sf_idx) {
+        SurfaceFill &surface_fill = surface_fills[sf_idx];
+        {
         // Create the filler object.
         std::unique_ptr<Fill> f = std::unique_ptr<Fill>(Fill::new_from_type(surface_fill.params.pattern));
         f->set_bounding_box(bbox);
@@ -1233,8 +1410,12 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
             assert(fill_concentric != nullptr);
             fill_concentric->print_config = &this->object()->print()->config();
             fill_concentric->print_object_config = &this->object()->config();
-        } else if (surface_fill.params.pattern == ipLightning)
-            dynamic_cast<FillLightning::Filler*>(f.get())->generator = lightning_generator;
+        } else if (surface_fill.params.pattern == ipLightning) {
+            auto *lightning_filler = dynamic_cast<FillLightning::Filler*>(f.get());
+            lightning_filler->generator = lightning_generator;
+            // Ginger continuous_path_infill_as_wall: the islands whose wall already is the ring.
+            lightning_filler->fused_islands = this->wall_fused_islands.empty() ? nullptr : &this->wall_fused_islands;
+        }
         // calculate flow spacing for infill pattern generation
         bool using_internal_flow = ! surface_fill.surface.is_solid() && ! surface_fill.params.bridge;
         double link_max_length = 0.;
@@ -1260,6 +1441,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         params.density 		     = float(0.01 * surface_fill.params.density);
         params.multiline         = surface_fill.params.multiline;
         params.connect_polygons  = surface_fill.params.connect_polygons;
+        params.start_at_wall     = surface_fill.params.start_at_wall && surface_fill.params.pattern != ipConcentricInternal;
 		params.dont_adjust		 = false; //  surface_fill.params.dont_adjust;
         params.anchor_length     = surface_fill.params.anchor_length;
 		params.anchor_length_max = surface_fill.params.anchor_length_max;
@@ -1277,6 +1459,33 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 		params.no_extrusion_overlap = surface_fill.params.overlap;
         auto &region_config = layerm->region().config();
         params.config               = &region_config;
+        // Ginger continuous_path_infill_ring_always: the sparse ring is a second wall, wanted on every
+        // layer and not only where the demand-driven tree happens to give the connector something
+        // to walk along.
+        // 2026-09-28: sulla connessione EFFETTIVA di questa superficie (connect_polygons), non sul solo
+        // interruttore: col lightning a ml != 2 l'interruttore puo' essere acceso ma lo sparse non e' connesso.
+        params.ring_always          = surface_fill.params.connect_polygons &&
+                                      bool(region_config.continuous_path_infill_ring_always) &&
+                                      surface_fill.params.extrusion_role == erInternalInfill;
+        // Ginger: isteresi fra layer. Il connettore sceglie una delle due
+        // meta' complementari del contorno e a pari costo puo' ribaltarsi da un layer all'altro
+        // (basta che il reticolo cambi una corda dall'altra parte del pezzo): il cordolo salta da
+        // un muro all'altro dell'appendice e il layer sopra ci stampa sul vuoto. Qui gli passiamo
+        // lo sparse gia' emesso nel layer sotto, cosi' a pari costo ricalca quello. Vale solo con
+        // connect_infill, che per questo riempie i layer in fila (PrintObject::infill). Anche qui la
+        // connessione effettiva della superficie (2026-09-28), come ring_always.
+        Polylines prev_cover;
+        if (surface_fill.params.connect_polygons && surface_fill.params.extrusion_role == erInternalInfill &&
+            this->lower_layer != nullptr) {
+            for (const LayerRegion *lr : this->lower_layer->regions())
+                for (const ExtrusionEntity *ee : lr->fills.entities)
+                    if (const ExtrusionEntityCollection *ec = dynamic_cast<const ExtrusionEntityCollection*>(ee))
+                        for (const ExtrusionEntity *e : ec->entities)
+                            if (e->role() == erInternalInfill)
+                                append(prev_cover, e->as_polylines());
+            if (! prev_cover.empty())
+                params.prev_cover = &prev_cover;
+        }
         params.pattern              = surface_fill.params.pattern;
 
         if( surface_fill.params.pattern == ipLockedZag ) {
@@ -1296,7 +1505,7 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 
         }
 		// Grid normally forbids reversing a fill line (the two crossing sweeps rely on a fixed
-		// direction). But with single_path_mode the whole region is ONE connected path/loop, so
+		// direction). But with connect_infill the whole region is ONE connected path/loop, so
 		// its global direction is arbitrary: it MUST stay reversible, otherwise the path always starts
 		// at its fixed first point instead of where the wall seam ended — a huge wall->infill travel
 		// across the island (the chainer cannot flip a non-reversible path toward the current position).
@@ -1323,11 +1532,29 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
                 params.dont_adjust = true;
             }
 			// BBS: make fill
+			const auto sp_fill_t0 = FillPatternProfile::enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 			f->fill_surface_extrusion(&surface_fill.surface,
 				params,
-				m_regions[surface_fill.region_id]->fills.entities);
+				fill_out[sf_idx]);
+			if (FillPatternProfile::enabled())
+				FillPatternProfile::get().add(std::string(ExtrusionEntity::role_to_string(params.extrusion_role)) + " / " + std::string(ConfigOptionEnum<InfillPattern>::get_enum_names()[size_t(params.pattern)]),
+				                              std::chrono::duration<double>(std::chrono::steady_clock::now() - sp_fill_t0).count());
 		}
-    }
+        }
+    };
+    // Sotto le due superfici non vale la pena di svegliare i thread.
+    if (surface_fills.size() >= 2)
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, surface_fills.size()),
+                          [&fill_one](const tbb::blocked_range<size_t> &r) {
+                              for (size_t k = r.begin(); k < r.end(); ++ k)
+                                  fill_one(k);
+                          });
+    else
+        for (size_t k = 0; k < surface_fills.size(); ++ k)
+            fill_one(k);
+    for (size_t k = 0; k < surface_fills.size(); ++ k)
+        append(m_regions[surface_fills[k].region_id]->fills.entities, std::move(fill_out[k]));
+
 
     // add thin fill regions
     // Unpacks the collection, creates multiple collections per path.

@@ -4,6 +4,7 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/GCode/PelletScrewLaw.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "WipeTowerDialog.hpp"
@@ -2193,6 +2194,11 @@ void TabPrint::build()
     optgroup->append_single_option_line("wall_loops", "strength_settings_walls#wall-loops");
         optgroup->append_single_option_line("alternate_extra_wall", "strength_settings_walls#alternate-extra-wall");
         optgroup->append_single_option_line("detect_thin_wall", "strength_settings_walls#detect-thin-wall");
+        // Ginger: i rib sono connettori fra i loop di PARETE. Stavano in Others > Special mode solo perche'
+        // nati col percorso continuo (tolto il 2026-09-27); sono indipendenti. L'ancora della guida e' la vecchia.
+        optgroup->append_single_option_line("wall_ribs", "others_settings_special_mode#continuous-path");
+        optgroup->append_single_option_line("wall_rib_max_length", "others_settings_special_mode#continuous-path");
+        optgroup->append_single_option_line("wall_rib_seam", "others_settings_special_mode#continuous-path");
 
         optgroup = page->new_optgroup(L("Top/bottom shells"), L"param_shell");
 
@@ -2200,16 +2206,26 @@ void TabPrint::build()
         optgroup->append_single_option_line("top_shell_thickness", "strength_settings_top_bottom_shells#shell-thickness");
         optgroup->append_single_option_line("top_surface_density", "strength_settings_top_bottom_shells#surface-density");
         optgroup->append_single_option_line("top_surface_pattern", "strength_settings_top_bottom_shells#surface-pattern");
-        optgroup->append_single_option_line("bottom_shell_layers", "strength_settings_top_bottom_shells#shell-layers");
+        optgroup->append_single_option_line("connect_top_surface", "strength_settings_top_bottom_shells#connect-surface");
+optgroup->append_single_option_line("bottom_shell_layers", "strength_settings_top_bottom_shells#shell-layers");
         optgroup->append_single_option_line("bottom_shell_thickness", "strength_settings_top_bottom_shells#shell-thickness");
         optgroup->append_single_option_line("bottom_surface_density", "strength_settings_top_bottom_shells#surface-density");
         optgroup->append_single_option_line("bottom_surface_pattern", "strength_settings_top_bottom_shells#surface-pattern");
-        optgroup->append_single_option_line("top_bottom_infill_wall_overlap", "strength_settings_top_bottom_shells#infillwall-overlap");
+        optgroup->append_single_option_line("connect_bottom_surface", "strength_settings_top_bottom_shells#connect-surface");
+        optgroup->append_single_option_line("concentric_even_beads", "strength_settings_top_bottom_shells#connect-surface");
+        optgroup->append_single_option_line("surface_start_at_wall", "strength_settings_top_bottom_shells#surface-pattern");
+optgroup->append_single_option_line("top_bottom_infill_wall_overlap", "strength_settings_top_bottom_shells#infillwall-overlap");
 
         optgroup = page->new_optgroup(L("Infill"), L"param_infill");
         optgroup->append_single_option_line("sparse_infill_density", "strength_settings_infill#sparse-infill-density");
         optgroup->append_single_option_line("fill_multiline", "strength_settings_infill#fill-multiline");
         optgroup->append_single_option_line("sparse_infill_pattern", "strength_settings_infill#sparse-infill-pattern");
+        // Ginger: la connessione del riempimento e i suoi due modi di fare l'anello.
+        optgroup->append_single_option_line("connect_infill", "strength_settings_infill#connect-infill");
+        optgroup->append_single_option_line("continuous_path_infill_as_wall", "others_settings_special_mode#continuous-path");
+        optgroup->append_single_option_line("continuous_path_infill_ring_always", "others_settings_special_mode#continuous-path");
+        // Ginger: l'ordine del riempimento (router), accanto alla sua geometria.
+        optgroup->append_single_option_line("route_infill", "strength_settings_infill#route-infill");
         optgroup->append_single_option_line("infill_direction", "strength_settings_infill#direction");
         optgroup->append_single_option_line("sparse_infill_rotate_template", "strength_settings_infill_rotation_template_metalanguage");
         optgroup->append_single_option_line("skin_infill_density", "strength_settings_patterns#locked-zag");
@@ -2226,6 +2242,8 @@ void TabPrint::build()
         optgroup->append_single_option_line("infill_anchor_max", "strength_settings_infill#anchor");
         optgroup->append_single_option_line("infill_anchor", "strength_settings_infill#anchor");
         optgroup->append_single_option_line("internal_solid_infill_pattern", "strength_settings_infill#internal-solid-infill");
+        // Ginger: accanto ai campi che disattiva, cosi' il rapporto si vede.
+        optgroup->append_single_option_line("solid_infill_as_top", "strength_settings_infill#internal-solid-infill");
         optgroup->append_single_option_line("solid_infill_direction", "strength_settings_infill#direction");
         optgroup->append_single_option_line("solid_infill_rotate_template", "strength_settings_infill_rotation_template_metalanguage");
         optgroup->append_single_option_line("gap_fill_target", "strength_settings_infill#apply-gap-fill");
@@ -2238,6 +2256,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("bridge_angle", "strength_settings_advanced#bridge-infill-direction");
         optgroup->append_single_option_line("internal_bridge_angle", "strength_settings_advanced#bridge-infill-direction"); // ORCA: Internal bridge angle override
         optgroup->append_single_option_line("minimum_sparse_infill_area", "strength_settings_advanced#minimum-sparse-infill-threshold");
+        optgroup->append_single_option_line("minimum_solid_infill_width");
         optgroup->append_single_option_line("infill_combination", "strength_settings_advanced#infill-combination");
         optgroup->append_single_option_line("infill_combination_max_layer_height", "strength_settings_advanced#max-layer-height");
         optgroup->append_single_option_line("detect_narrow_internal_solid_infill", "strength_settings_advanced#detect-narrow-internal-solid-infill");
@@ -2272,6 +2291,7 @@ void TabPrint::build()
         line.append_option(optgroup->get_option("overhang_3_4_speed"));
         line.append_option(optgroup->get_option("overhang_4_4_speed"));
         optgroup->append_line(line);
+        optgroup->append_single_option_line("overhang_measured_on");
         optgroup->append_separator();
         line = { L("Bridge"), L("Set speed for external and internal bridges") };
         line.append_option(optgroup->get_option("bridge_speed"));
@@ -2308,14 +2328,6 @@ void TabPrint::build()
         optgroup->append_single_option_line("max_volumetric_extrusion_rate_slope", "speed_settings_advanced");
         optgroup->append_single_option_line("max_volumetric_extrusion_rate_slope_segment_length", "speed_settings_advanced");
         optgroup->append_single_option_line("extrusion_rate_smoothing_external_perimeter_only", "speed_settings_advanced");
-        optgroup->append_single_option_line("pellet_ers_mode", "speed_settings_advanced");
-        optgroup->append_single_option_line("pellet_ers_travel_threshold_mm", "speed_settings_advanced");
-        optgroup->append_single_option_line("pellet_ers_ramp_profile", "speed_settings_advanced");
-        optgroup->append_single_option_line("pellet_ers_deceleration_slope", "speed_settings_advanced");
-        optgroup->append_single_option_line("pellet_ers_min_rate", "speed_settings_advanced");
-        optgroup->append_single_option_line("pellet_ers_pressure_tau", "speed_settings_advanced");
-        optgroup->append_single_option_line("pellet_ers_rampup_flow", "speed_settings_advanced");
-        optgroup->append_single_option_line("pellet_ers_rampdown_flow", "speed_settings_advanced");
 
     page = add_options_page(L("Support"), "custom-gcode_support"); // ORCA: icon only visible on placeholders
         optgroup = page->new_optgroup(L("Support"), L"param_support");
@@ -2401,6 +2413,8 @@ optgroup->append_single_option_line("skirt_loops", "others_settings_skirt#loops"
         optgroup->append_single_option_line("brim_type", "others_settings_brim#type");
         optgroup->append_single_option_line("brim_width", "others_settings_brim#width");
         optgroup->append_single_option_line("brim_object_gap", "others_settings_brim#brim-object-gap");
+        optgroup->append_single_option_line("brim_connect");
+        optgroup->append_single_option_line("brim_min_length");
         optgroup->append_single_option_line("brim_ears_max_angle", "others_settings_brim#ear-max-angle");
         optgroup->append_single_option_line("brim_ears_detection_length", "others_settings_brim#ear-detection-radius");
 
@@ -2413,10 +2427,6 @@ optgroup->append_single_option_line("skirt_loops", "others_settings_skirt#loops"
         optgroup->append_single_option_line("spiral_mode_max_xy_smoothing", "others_settings_special_mode#max-xy-smoothing");
         optgroup->append_single_option_line("spiral_starting_flow_ratio", "others_settings_special_mode#spiral-starting-flow-ratio");
         optgroup->append_single_option_line("spiral_finishing_flow_ratio", "others_settings_special_mode#spiral-finishing-flow-ratio");
-
-        optgroup->append_single_option_line("single_path_mode", "others_settings_special_mode#single-path");
-        optgroup->append_single_option_line("single_path_wall_ribs", "others_settings_special_mode#single-path");
-        optgroup->append_single_option_line("single_path_wall_rib_max_length", "others_settings_special_mode#single-path");
 
         optgroup->append_single_option_line("timelapse_type", "others_settings_special_mode#timelapse");
 
@@ -3294,10 +3304,20 @@ void TabFilament::update_filament_overrides_page(const DynamicPrintConfig* print
 
     const bool have_retract_length = m_config->option("filament_retraction_length")->is_nil() ||
                                      m_config->opt_float("filament_retraction_length", extruder_idx) > 0;
+    // Ginger: with the pellet screw law (retraction 0) the lift overrides stay editable: the slicer lifts at every stop
+    const bool screw_law = m_config->has("screw_law_enable") && m_config->opt_bool("screw_law_enable", extruder_idx);
+    auto is_lift_key = [](const std::string &k) {
+        return k == "filament_z_hop" || k == "filament_z_hop_types" || k == "filament_retract_lift_above" ||
+               k == "filament_retract_lift_below" || k == "filament_retract_lift_enforce";
+    };
 
     for (const std::string& opt_key : opt_keys)
     {
-        bool is_checked = opt_key=="filament_retraction_length" ? true : have_retract_length;
+        bool is_checked = opt_key=="filament_retraction_length" ? true : (have_retract_length || (screw_law && is_lift_key(opt_key)));
+        // Ginger: keys the screw law takes over (PelletScrewLaw::takeover) are greyed while it is on
+        if (screw_law && opt_key != "filament_z_hop" && opt_key.rfind("filament_", 0) == 0 &&
+            std::find(PelletScrewLaw::takeover_keys().begin(), PelletScrewLaw::takeover_keys().end(), opt_key.substr(9)) != PelletScrewLaw::takeover_keys().end())
+            is_checked = false;
         m_overrides_options[opt_key]->Enable(is_checked);
 
         is_checked &= !m_config->option(opt_key)->is_nil();
@@ -3546,6 +3566,22 @@ void TabFilament::build()
         optgroup->append_line(line);
         //BBS
         add_filament_overrides_page();
+
+        // Ginger: pellet screw law
+        page = add_options_page(L("Screw law"), "advanced");
+        optgroup = page->new_optgroup(L("Pellet screw law"), L"param_flow_ratio_and_pressure_advance");
+        optgroup->append_single_option_line("screw_law_enable");
+        optgroup->append_single_option_line("screw_law_restart_scale");
+        optgroup->append_single_option_line("screw_law_coast_scale");
+        optgroup->append_single_option_line("screw_law_anchor");
+        optgroup->append_single_option_line("screw_law_short_run_min_speed");
+        optgroup->append_single_option_line("screw_law_flow_slope");
+        optgroup = page->new_optgroup(L("Screw characterization"), L"param_advanced");
+        option = optgroup->get_option("screw_law_parameters");
+        option.opt.full_width = true;
+        option.opt.is_code = true;
+        option.opt.height = 25;
+        optgroup->append_single_option_line(option);
         const int gcode_field_height = 15; // 150
         const int notes_field_height = 25; // 250
 
@@ -3659,9 +3695,18 @@ void TabFilament::toggle_options()
       toggle_option("slow_down_layer_time", !has_volume_based_cooling);
       toggle_option("cooling_time_per_cross_section", has_volume_based_cooling);
     }
+    if (m_active_page->title() == L("Screw law")) {
+        const bool screw_law = m_config->opt_bool("screw_law_enable", 0);
+        for (auto el : {"screw_law_restart_scale", "screw_law_coast_scale", "screw_law_anchor", "screw_law_short_run_min_speed",
+                        "screw_law_flow_slope", "screw_law_parameters"})
+            toggle_option(el, screw_law);
+    }
     if (m_active_page->title() == L("Filament"))
     {
-        bool pa = m_config->opt_bool("enable_pressure_advance", 0);
+        // Ginger: pressure advance is taken over (explicitly 0) by the pellet screw law
+        const bool law_pa = m_config->has("screw_law_enable") && m_config->opt_bool("screw_law_enable", 0);
+        toggle_option("enable_pressure_advance", !law_pa);
+        bool pa = !law_pa && m_config->opt_bool("enable_pressure_advance", 0);
         toggle_option("pressure_advance", pa);
 
         //Orca: Enable the plates that should be visible when multi bed support is enabled or a BBL printer is selected; otherwise, enable only the plate visible for the selected bed type.
@@ -4516,15 +4561,17 @@ void TabPrinter::toggle_options()
         // user can customize other retraction options if retraction is enabled
         //BBS
         bool retraction = have_retract_length || use_firmware_retraction;
+        // Ginger: pellet printers lift without retracting (pellet screw law: retraction 0, lift at every stop)
+        const bool lift = retraction || m_config->opt_bool("pellet_modded_printer");
         std::vector<std::string> vec = {"z_hop", "retract_when_changing_layer"};
         for (auto el : vec)
-            toggle_option(el, retraction, i);
+            toggle_option(el, lift, i);
 
         // retract lift above / below + enforce only applies if using retract lift
         vec.resize(0);
         vec = {"retract_lift_above", "retract_lift_below", "retract_lift_enforce"};
         for (auto el : vec)
-          toggle_option(el, retraction && (m_config->opt_float("z_hop", i) > 0), i);
+          toggle_option(el, lift && (m_config->opt_float("z_hop", i) > 0), i);
 
         // some options only apply when not using firmware retraction
         vec.resize(0);
@@ -4537,6 +4584,15 @@ void TabPrinter::toggle_options()
 
         bool wipe = retraction && m_config->opt_bool("wipe", i);
         toggle_option("retract_before_wipe", wipe, i);
+
+        // Ginger: keys the pellet screw law takes over (PelletScrewLaw::takeover) are greyed while it is on (filament)
+        const ConfigOptionBools *law_opt = wxGetApp().preset_bundle->filaments.get_edited_preset().config.option<ConfigOptionBools>("screw_law_enable");
+        if (law_opt != nullptr && !law_opt->values.empty() && law_opt->get_at(0)) {
+            for (auto el : { "retraction_length", "retract_restart_extra", "wipe", "wipe_distance", "retract_before_wipe",
+                             "retract_lift_above", "retract_lift_below", "retract_lift_enforce", "z_hop_types", "travel_slope" })
+                toggle_option(el, false, i);
+            toggle_option("use_firmware_retraction", false);
+        }
         if (use_firmware_retraction && wipe) {
             //wxMessageDialog dialog(parent(),
             MessageDialog dialog(parent(),

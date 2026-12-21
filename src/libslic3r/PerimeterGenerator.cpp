@@ -223,6 +223,14 @@ static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perime
             paths.emplace_back(std::move(path));
         }
 
+        // Ginger (2026-09-07): stessa regola sliver del ramo Arachne (vedi sotto). Gated su wall_ribs.
+        if (perimeter_generator.config->wall_ribs) {
+            double plen = 0.;
+            for (const ExtrusionPath &pp : paths)
+                plen += pp.length();
+            if (plen < 4. * double(paths.front().width) * double(scale_(1.)))
+                continue;
+        }
         coll.append(ExtrusionLoop(std::move(paths), loop_role));
     }
     
@@ -507,6 +515,24 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
             extrusion_paths_append(paths, *extrusion, role, is_external ? perimeter_generator.ext_perimeter_flow : perimeter_generator.perimeter_flow);
         }
 
+        // Ginger (figure plate 3, layer 64): un anello di parete piu' corto di 2.5
+        // cordoni (fori che si stanno chiudendo, 1-2 mm di perimetro: 83 in 74 layer) non e' un cordone
+        // stampabile ("non verranno mai"), ma e' un OSTACOLO per il planner dei rib (35 dei 55 layer con
+        // rib scartati per ostacolo li avevano) e un'unita' in piu' da raggiungere con un travel. Stessa
+        // soglia della regola sui riempimenti sliver.
+        // ("ogni foro deve avere il rib"): soglia = 4 cordoni, la stessa sotto cui il
+        // planner dei rib scarta un loop come too_short (non puo' ospitare due tagli a uno stagger).
+        // Cosi' ogni anello di parete STAMPATO e' anche un candidato rib; sotto, il foro (diametro
+        // < 2.4 mm con cordone 1.9) non e' comunque un anello stampabile.
+        // 2026-09-26: gate spostato da continuous_path_mode a wall_ribs. La soglia e' quella dei rib ed e'
+        // il planner dei rib a volere ogni anello stampato come candidato: senza rib lo scarto non serve.
+        if (! paths.empty() && perimeter_generator.config->wall_ribs) {
+            double plen = 0.;
+            for (const ExtrusionPath &pp : paths)
+                plen += pp.length();
+            if (plen < 4. * double(paths.front().width) * double(scale_(1.)))
+                paths.clear();
+        }
         // Append paths to collection.
         if (!paths.empty()) {
             if (extrusion->is_closed) {
@@ -832,8 +858,22 @@ ExtrusionPaths sort_extra_perimeters(const ExtrusionPaths& extra_perims, int ind
     for (const ExtrusionPath &path : sorted_paths) {
         if (!reconnected.empty() && (reconnected.back().last_point() - path.first_point()).cast<double>().squaredNorm() <
                                         extrusion_spacing * extrusion_spacing * 4.0) {
-            reconnected.back().polyline.points.insert(reconnected.back().polyline.points.end(), path.polyline.points.begin(),
-                                                      path.polyline.points.end());
+            ExtrusionPath &dst = reconnected.back();
+            // Ginger (2026-10-01): concatenazione con le larghezze per segmento: quelle di dst, il raccordo
+            // (larghezza del primo segmento di path), quelle di path.
+            const bool keep_w = dst.has_variable_width() || path.has_variable_width();
+            std::vector<float> w;
+            if (keep_w) {
+                for (size_t q = 0; q + 1 < dst.polyline.points.size(); ++ q) w.push_back(dst.segment_width(q));
+                w.push_back(path.segment_width(0));
+                for (size_t q = 0; q + 1 < path.polyline.points.size(); ++ q) w.push_back(path.segment_width(q));
+            }
+            dst.polyline.points.insert(dst.polyline.points.end(), path.polyline.points.begin(), path.polyline.points.end());
+            if (keep_w) {
+                dst.widths = std::move(w);
+                if (! dst.has_variable_width()) dst.widths.clear();
+                dst.update_nominal_from_widths();
+            }
         } else {
             reconnected.push_back(path);
         }

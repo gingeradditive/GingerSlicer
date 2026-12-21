@@ -38,6 +38,8 @@ set(lisbslic3r_sources
     Arachne/BeadingStrategy/BeadingStrategy.hpp
     Arachne/BeadingStrategy/DistributedBeadingStrategy.cpp
     Arachne/BeadingStrategy/DistributedBeadingStrategy.hpp
+    Arachne/BeadingStrategy/EvenBeadingStrategy.cpp
+    Arachne/BeadingStrategy/EvenBeadingStrategy.hpp
     Arachne/BeadingStrategy/LimitedBeadingStrategy.cpp
     Arachne/BeadingStrategy/LimitedBeadingStrategy.hpp
     Arachne/BeadingStrategy/OuterWallInsetBeadingStrategy.cpp
@@ -223,6 +225,8 @@ set(lisbslic3r_sources
     GCode/PostProcessor.hpp
     GCode/PressureEqualizer.cpp
     GCode/PressureEqualizer.hpp
+    GCode/PelletScrewLaw.cpp
+    GCode/PelletScrewLaw.hpp
     GCode/PrintExtents.cpp
     GCode/PrintExtents.hpp
     GCodeReader.cpp
@@ -454,6 +458,8 @@ set(lisbslic3r_sources
     VariableWidth.hpp
     WallRibs.cpp
     WallRibs.hpp
+    WallFusion.cpp
+    WallFusion.hpp
     Zipper.cpp
     Zipper.hpp
 )

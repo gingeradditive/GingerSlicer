@@ -99,13 +99,6 @@ static t_config_enum_values s_keys_map_GCodeFlavor {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(GCodeFlavor)
 
-static t_config_enum_values s_keys_map_PelletERSRampProfile {
-    { "linear",      int(PelletERSRampProfile::Linear) },
-    { "sqrt",        int(PelletERSRampProfile::Sqrt) },
-    { "exponential", int(PelletERSRampProfile::Exponential) }
-};
-CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(PelletERSRampProfile)
-
 static t_config_enum_values s_keys_map_FuzzySkinType {
     { "none",           int(FuzzySkinType::None) },
     { "external",       int(FuzzySkinType::External) },
@@ -256,12 +249,30 @@ static t_config_enum_values s_keys_map_SupportType{
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(SupportType)
 
+bool infill_pattern_can_connect(InfillPattern p, int multiline)
+{
+    // Ginger (2026-09-28): il lightning SOLO a 2 linee. A 2 linee ogni ramo ha due binari e il percorso
+    // a tasche (FillLightning, GINGER_LN_POCKETS, gated su multiline == 2) chiude ogni albero in un
+    // anello: un pezzo per layer, nessun capo libero, niente di raddoppiato. A 1 linea un albero non si
+    // percorre senza tornare sui rami o viaggiare, e il connettore sceglieva di ripassarli sfalsati:
+    // LN80 all'80% 16% di sparse estruso due volte, sparse x2.3, e comunque 39 pezzi per layer (DFM 7.6).
+    // A 3 linee passa per ritaglio + connettore e si rompe (70 m di travel). Cura fa lo stesso: Connect
+    // Infill Polygons solo con moltiplicatore pari, e a 1 linea gli alberi restano aperti. Il percorso
+    // unico a 1 linea c'e' comunque: "Merge infill with wall", che non passa di qui.
+    if (p == ipLightning)
+        return multiline == 2;
+    return p == ipRectilinear || p == ipAlignedRectilinear || p == ipGrid || p == ipTriangles ||
+           p == ipStars || p == ipCubic || p == ipQuarterCubic || p == ipZigZag ||
+           p == ipCrossZag || p == ipLockedZag;
+}
+
 static t_config_enum_values s_keys_map_SeamPosition {
     { "nearest",        spNearest },
     { "aligned",        spAligned },
     { "aligned_back",   spAlignedBack },
     { "back",           spRear },
-    { "random",         spRandom }
+    { "random",         spRandom },
+    { "minimum_travels", spMinimumTravels }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(SeamPosition)
 
@@ -305,6 +316,14 @@ static t_config_enum_values s_keys_map_GapFillTarget {
     { "nowhere",           gftNowhere },
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(GapFillTarget)
+
+// Ginger
+static t_config_enum_values s_keys_map_OverhangMeasuredOn {
+    { "outline",        omoOutline },
+    { "all_lines",      omoAllLines },
+    { "walls_solid",    omoWallsSolid },
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(OverhangMeasuredOn)
 
 static const t_config_enum_values s_keys_map_SLADisplayOrientation = {
     { "landscape",      sladoLandscape},
@@ -1219,6 +1238,28 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloatOrPercent(0, false));
 
+    // Ginger
+    def = this->add("overhang_measured_on", coEnum);
+    def->label = L("Overhang measured on");
+    def->category = L("Speed");
+    def->tooltip = L("What the overhang of a wall is measured on, on the layer below, to choose the overhang speed.\n\n"
+                     "Layer outline: the outline of the layer below. A wall leaning into the part lies over the "
+                     "interior of that outline and is never slowed down, whatever is printed there.\n"
+                     "All printed lines: the lines printed on the layer below, sparse infill included. A wall "
+                     "leaning into the part is slowed down where nothing was printed under it.\n"
+                     "Walls and solid infill: as above, but sparse infill does not hold up a wall.\n\n"
+                     "With the last two, a wall is checked along its whole length, not only at its corners. "
+                     "Bridges are not affected.");
+    def->enum_keys_map = &ConfigOptionEnum<OverhangMeasuredOn>::get_enum_values();
+    def->enum_values.push_back("outline");
+    def->enum_values.push_back("all_lines");
+    def->enum_values.push_back("walls_solid");
+    def->enum_labels.push_back(L("Layer outline"));
+    def->enum_labels.push_back(L("All printed lines"));
+    def->enum_labels.push_back(L("Walls and solid infill"));
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<OverhangMeasuredOn>(omoOutline));
+
     def = this->add("bridge_speed", coFloat);
     def->label = L("External");
     def->category = L("Speed");
@@ -1281,6 +1322,25 @@ void PrintConfigDef::init_fff_params()
     def->sidetext = "mm";	// milimeters, don't need translation
     def->min = 0;
     def->max = 2;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def = this->add("brim_connect", coBool);
+    def->label = L("Connect brim");
+    def->category = L("Support");
+    def->tooltip = L("Fuse the rings of each brim island into one closed path, as Connect top surface does with "
+                     "the concentric pattern: one start and one stop per island instead of one per ring.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("brim_min_length", coFloat);
+    def->label = L("Brim minimum length");
+    def->category = L("Support");
+    def->tooltip = L("Brim paths shorter than this are not printed (with Connect brim, measured after the rings "
+                     "are fused). Short brim pieces around small features cost a stop and a restart and are too "
+                     "short to stick to the bed. 0 keeps every path.");
+    def->sidetext = "mm";	// milimeters, don't need translation
+    def->min = 0;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.));
 
@@ -2383,51 +2443,263 @@ void PrintConfigDef::init_fff_params()
     // Infill multiline
     def             = this->add("fill_multiline", coInt);
     def->label      = L("Fill Multiline");
+    // Ginger: la categoria mancava del tutto, quindi l'opzione restava fuori dai raggruppamenti per
+    // categoria (ricerca e diff delle impostazioni) pur vivendo in Strength > Infill.
+    def->category   = L("Strength");
     def->tooltip    = L("Using multiple lines for the infill pattern, if supported by infill pattern.");
     def->min = 1;
     def->max = 10; // Maximum number of lines for infill pattern
     def->set_default_value(new ConfigOptionInt(1));
 
-    // Connect infill polygons (Cura-style single-path infill).
-    def             = this->add("single_path_mode", coBool);
-    def->label      = L("Single path");
-    def->category   = L("Others");
-    def->tooltip    = L("Pellet travel-minimization mode (similar to Cura's \"Connect Infill Lines\", taken further). "
-                        "When enabled: (1) connectable line-based infill (Rectilinear, Grid, Triangles, Lightning, ...) "
-                        "is joined into one continuous path along the inner wall, with no internal travel; (2) the inner "
-                        "wall ends exactly where the infill begins, so there is no wall-to-infill travel; (3) on islands "
-                        "with no connectable infill, the wall seam is placed at the point closest to where the previous "
-                        "island ended, minimizing the unavoidable travel between separate islands. Critical for pellet "
-                        "printers, where long travel moves degrade the melt. The infill-connect part (1) only applies to "
-                        "line-based patterns; the wall and inter-island seam optimization (2,3) applies to any pattern and "
-                        "even at 0% infill.");
+    // Ginger: connessione del riempimento in un percorso solo. E' l'equivalente diretto di
+    // connect_infill_polygons / zig_zaggify_infill di Cura, portato oltre: dove Cura unisce cio' che
+    // puo', qui la garanzia e' un percorso per isola. Vive in Strength > Infill perche' e' geometria
+    // di riempimento e sta tutta in Fill/ - l'esportatore non la guarda mai. Indipendente da
+    // route_infill e da seam_position = minimum_travels, che si occupano di come il layer viene
+    // percorso, non di cosa viene generato.
+    def             = this->add("connect_infill", coBool);
+    def->label      = L("Connect infill");
+    def->category   = L("Strength");
+    def->tooltip    = L("Join the sparse infill of an island into a single continuous path along the inner "
+                        "wall, so the head never travels inside it. Top and bottom surfaces have their own "
+                        "options (Connect top surface, Connect bottom surface). "
+                        "Only line-based sparse patterns can be connected - with the others the option "
+                        "is greyed out, because it would have no effect. Lightning is connected only with "
+                        "Fill multiline = 2, where every tree becomes a closed ring: with one line a tree "
+                        "cannot be walked without going back over its branches, so it stays open (for one "
+                        "path at one line use Merge infill with wall). Connecting changes the geometry, "
+                        "not the printing order: the order is Route infill as one chain, and the two are "
+                        "independent.");
     def->mode       = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
-    // Ginger: rib connectors between the wall loops of an island (single_path_mode sub-option).
-    def             = this->add("single_path_wall_ribs", coBool);
-    def->label      = L("Wall rib connectors");
+    // Ginger (2026-10-02): la connessione delle superfici, staccata da connect_infill. Prima connect_infill
+    // valeva anche per top, bottom e solido interno, e la GUI lo spegneva guardando solo il pattern dello
+    // sparse: con uno sparse non connettibile il campo era grigio ma continuava ad agire sulle superfici.
+    // Il solido interno segue la superficie di top: con solid_infill_as_top lo diventa comunque.
+    def             = this->add("connect_top_surface", coBool);
+    def->label      = L("Connect top surface");
+    def->category   = L("Strength");
+    def->tooltip    = L("Print each top surface patch, and the internal solid infill, as few continuous paths as "
+                        "possible. With the concentric pattern the rings are kept closed and fused into one path; "
+                        "with the line patterns the patch can be entered from either end instead of always the "
+                        "same one. Patches shorter than 2.5 line widths are not printed: they cost a dedicated "
+                        "travel and would never form a bead.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def             = this->add("connect_bottom_surface", coBool);
+    def->label      = L("Connect bottom surface");
+    def->category   = L("Strength");
+    def->tooltip    = L("Print each bottom surface patch as few continuous paths as possible. With the concentric "
+                        "pattern the rings are kept closed and fused into one path; with the line patterns the "
+                        "patch can be entered from either end instead of always the same one. Patches shorter "
+                        "than 2.5 line widths are not printed: they cost a dedicated travel and would never "
+                        "form a bead.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    // Ginger (2026-10-09, poppot): anelli pari nel concentrico connesso (EvenBeadingStrategy). Arachne nel concentrico
+    // usava parametri fissi (Bambu, 2022) e un cordone dispari aperto al centro di ogni toppa a larghezza "dispari".
+    def             = this->add("concentric_even_beads", coBool);
+    def->label      = L("Even rings only");
+    def->category   = L("Strength");
+    def->tooltip    = L("Concentric pattern with connected surfaces: always lay an even number of beads across a patch, "
+                        "so every patch is made of closed rings fused into one path, without an open single bead in "
+                        "the middle (a short stub or a blob on the surface). The leftover width is spread over a "
+                        "central band of 6 rings, from 85% to 170% of the nozzle diameter; the outer rings keep the "
+                        "nominal width. Narrow strips become a hairpin of two narrower beads, down to 55% of the "
+                        "nozzle diameter.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def             = this->add("concentric_max_bead_width", coFloatOrPercent);
+    def->label      = L("Maximum ring width");
+    // fixed value: not in the GUI nor in the preset (CLI override for tests only), no category = no object menu
+    def->category   = "";
+    def->tooltip    = L("Even rings only: the widest bead the central band may print to stay with an even count. "
+                        "If expressed as a %, it will be computed over the nozzle diameter.");
+    def->sidetext   = L("mm or %");
+    def->ratio_over = "nozzle_diameter";
+    def->min        = 0;
+    def->max        = 1000;
+    def->max_literal = 20;
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionFloatOrPercent(170., true));
+
+    def             = this->add("concentric_min_hairpin_width", coFloatOrPercent);
+    def->label      = L("Minimum hairpin width");
+    // fixed value: not in the GUI nor in the preset (CLI override for tests only), no category = no object menu
+    def->category   = "";
+    def->tooltip    = L("Even rings only: a strip too narrow for two normal beads is printed as a hairpin of two beads "
+                        "down to this width; below twice this width it stays a single bead. "
+                        "If expressed as a %, it will be computed over the nozzle diameter.");
+    def->sidetext   = L("mm or %");
+    def->ratio_over = "nozzle_diameter";
+    def->min        = 0;
+    def->max        = 1000;
+    def->max_literal = 20;
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionFloatOrPercent(55., true));
+
+    def             = this->add("concentric_band_beads", coInt);
+    def->label      = L("Central band rings");
+    // fixed value: not in the GUI nor in the preset (CLI override for tests only), no category = no object menu
+    def->category   = "";
+    def->tooltip    = L("Even rings only: how many central rings share the leftover width. The other rings keep the "
+                        "nominal width, so they stay exact offsets of each other.");
+    def->min        = 2;
+    def->max        = 100;
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(6));
+
+    // Ginger: concentric and spiral surfaces otherwise start at their centre, one island radius away
+    // from where the wall ended (an unretractable pellet travel, and the smallest rings laid first).
+    def             = this->add("surface_start_at_wall", coBool);
+    def->label      = L("Start surfaces at the wall");
+    def->category   = L("Strength");
+    def->tooltip    = L("Print the concentric and Archimedean chords patterns of the top, bottom and internal "
+                        "solid surfaces from the outside in, starting next to where the wall ended. "
+                        "Without it these patterns often start at the centre of the island, after a travel as "
+                        "long as its radius, and lay the smallest rings first. A spiral on a round surface is "
+                        "turned so that it starts where the wall ended; on other shapes the seam of the last "
+                        "wall is moved to the outer end of the spiral instead. With Connect top / bottom "
+                        "surface the pieces of a spiral surface are also joined into one path.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    // Ginger: il solido interno smette di essere una feature a se' e diventa top/bottom a tutti gli
+    // effetti - eredita pattern, densita', flusso e, tramite il ruolo, velocita' e accelerazione. Top e
+    // solido interno contigui diventano cosi' UNA toppa con un percorso solo, invece di due feature
+    // adiacenti separate da un salto. Il solido interno e' invisibile e il cordone e' lo stesso: e' la
+    // superficie a vista che detta le regole.
+    def             = this->add("solid_infill_as_top", coBool);
+    def->label      = L("Internal solid as top surface");
+    def->category   = L("Strength");
+    def->tooltip    = L("Print internal solid infill exactly like the top surface: same pattern, flow, "
+                        "speed and acceleration. Where internal solid touches the top of the same layer "
+                        "the two stop being separate features and are filled as one patch, which removes "
+                        "the travel between them. With the stock Orca defaults (monotonic top, rectilinear "
+                        "solid, different speeds) they never match by chance, so the jump is paid without "
+                        "anything in the interface saying so. When this is on, the internal solid infill "
+                        "fields are disabled because they no longer have any effect.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    // Ginger (2026-09-27): il router dell'infill, staccato da continuous_path_mode. E' ORDINE, non
+    // geometria: prende i pezzi di riempimento dell'isola (sparse, solido interno, top, bottom e il
+    // support agganciato) come fermate di un giro solo e interrompe l'anello dello sparse dove passa
+    // accanto a una toppa. Per regione, come il riempimento: GCode::extrude_infill applica la config di
+    // regione subito prima di instradare. Complemento di connect_infill (che fa i percorsi) e di
+    // seam_position = minimum_travels (che decide dove il muro finisce e l'infill comincia).
+    def             = this->add("route_infill", coBool);
+    def->label      = L("Route infill as one chain");
+    def->category   = L("Strength");
+    def->tooltip    = L("Print all the infill of an island as one chain instead of feature by feature. "
+                        "Sparse infill, internal solid infill, top and bottom surfaces become stops of a single "
+                        "tour, and when the sparse infill passes next to a patch it is interrupted there, the "
+                        "patch is printed and the sparse infill resumes from the same point. Without this, each "
+                        "feature is printed whole and the head travels back across the island for the patches "
+                        "it had already passed. Changes only the order, not the geometry.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    // Ginger (2026-09-27): continuous_path_mode NON esiste piu' come impostazione. Era diviso in:
+    // connect_infill (geometria), solid_infill_as_top, route_infill (ordine del riempimento) e
+    // seam_position = minimum_travels (seam, muri, isole, support). La definizione resta solo perche'
+    // i file vecchi (3MF, profili, G-code) la contengono: handle_legacy la lascia passare, la migrazione
+    // in handle_legacy_composite la traduce e poi la cancella. Non sta in nessuna classe di config, in
+    // nessuna pagina e in nessuna lista di preset: nessuno la legge, nessuno la salva.
+    def             = this->add("continuous_path_mode", coBool);
+    def->label      = L("Continuous path");
     def->category   = L("Others");
+    def->tooltip    = L("Legacy option, replaced by Connect infill, Internal solid as top surface, Route infill "
+                        "as one chain and Seam position = Minimum travels. Old projects and profiles are "
+                        "converted when loaded.");
+    def->mode       = comAdvanced;
+    // Fuori dalla riga di comando: li' non passa per la migrazione e verrebbe ignorata in silenzio, e
+    // tradurla non si puo' (il significato e' cambiato nel tempo). Meglio "Invalid option" che un
+    // confronto sbagliato senza avviso: si usano route_infill e seam_position.
+    def->cli        = ConfigOptionDef::nocli;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    // Ginger: rib connectors between the wall loops of an island. Porta con se' lo scarto degli anelli di
+    // parete sotto 4 cordoni (PerimeterGenerator): e' la soglia too_short del planner.
+    // Ginger: categoria Strength - sono connettori fra i loop di PARETE, vivono in Strength > Walls.
+    def             = this->add("wall_ribs", coBool);
+    def->label      = L("Wall rib connectors");
+    def->category   = L("Strength");
     def->tooltip    = L("Merge all wall loops of an island (outer wall and hole walls) into one continuous "
                         "extrusion path by adding short rib connectors at their closest approach: two touching "
                         "beads side by side, like a thin internal rib. Eliminates the travel moves between the "
                         "outer wall and each hole wall at the cost of a small amount of extra material, and adds "
                         "stiffness. Only walls printed as closed loops with the same role and width are merged. "
-                        "Requires Single path mode.");
+                        "Wall loops shorter than four bead widths (holes closing up) are dropped, since they are "
+                        "not printable beads and could not host a rib. "
+                        "Works on its own: ribs remove the travel between wall loops with or without Minimum "
+                        "travels.");
     def->mode       = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
-    def             = this->add("single_path_wall_rib_max_length", coFloat);
+    // Ginger: la cicatrice del loop fuso finisce DENTRO un rib - fra i due cordoni che si toccano,
+    // invece che su una parete a vista. E' una delle due cose che i rib danno (l'altra e' togliere il
+    // travel fra muro esterno e muri dei fori), quindi e' figlia dei rib e non del percorso continuo.
+    def             = this->add("wall_rib_seam", coBool);
+    def->label      = L("Hide seam in wall rib");
+    def->category   = L("Strength");
+    def->tooltip    = L("Place the seam of a rib-merged wall inside one of its ribs, where the start/stop "
+                        "scar is swallowed between the rib's two touching beads instead of sitting on a "
+                        "visible wall. Rib columns are vertical, so the seam column hides with them. With "
+                        "Seam position = Minimum travels, the rib anchor competes with the travel-optimal seam "
+                        "and the cheaper one wins; otherwise the nearest rib anchor is used. Turn this off to "
+                        "let the normal Seam position rule decide instead.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def             = this->add("wall_rib_max_length", coFloat);
     def->label      = L("Wall rib max length");
-    def->category   = L("Others");
+    def->category   = L("Strength");
     def->tooltip    = L("Maximum length of a wall rib connector. Wall loops farther apart than this are not "
                         "merged: a very long rib would cross half the part (and everything below it), while "
-                        "the travel it replaces is already minimized by Single path mode. Keep it in the range "
+                        "the travel it replaces is already minimized by Minimum travels. Keep it in the range "
                         "of a sensible structural rib.");
     def->sidetext   = L("mm");
     def->min        = 0;
     def->mode       = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(20.));
+
+    // Ginger: the sparse infill becomes the wall (connect_infill sub-option). See docs/ginger/DFM.md.
+    // Ginger: categoria Strength - modi di fare l'anello del riempimento, vivono in Strength > Infill.
+    def             = this->add("continuous_path_infill_as_wall", coBool);
+    def->label      = L("Merge infill with wall");
+    def->category   = L("Strength");
+    def->tooltip    = L("The outer wall itself takes over the sparse infill: instead of anchoring the Lightning "
+                        "branches against the wall (a visible junction, especially on transparent material), the "
+                        "wall loop detours inward around every branch, goes around it and comes back. The layer "
+                        "prints as ONE closed bead - no anchors, no free ends, free seam - and the branches "
+                        "inherit everything a wall gets: rib connectors, seam placement, wall speed and flow. "
+                        "The bead keeps its usual position (half a width from the surface) and the outer skin "
+                        "stays closed: the branch flanks are one spacing apart, so they cover the mouth. "
+                        "An island whose whole tree the wall absorbs is left with NO sparse infill at all - the "
+                        "wall is the infill, ring included; the few islands where a branch cannot be reached "
+                        "(around a hole) keep their fill so that branch still gets printed. "
+                        "Requires Lightning sparse infill and exactly ONE wall loop, with any Fill multiline "
+                        "(it does not need Connect infill: the infill is not connected, it becomes the wall); "
+                        "outside those conditions the normal infill is used instead.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def             = this->add("continuous_path_infill_ring_always", coBool);
+    def->label      = L("Always ring with infill");
+    def->category   = L("Strength");
+    def->tooltip    = L("Close the sparse infill ring on EVERY layer that has a sparse area, instead of leaving "
+                        "the choice to the single-path connector (which keeps it only where it costs no extra "
+                        "trail). Lightning is demand-driven, so on layers with a poor tree the ring disappears "
+                        "for a band of layers and shows up as banding on the inner surface. The ring stays "
+                        "infill - infill width and role - and the outer wall is a separate loop. Ignored when "
+                        "\"Merge infill with wall\" is on: there the ring IS the wall, so it is always present.");
+    def->mode       = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("sparse_infill_pattern", coEnum);
     def->label = L("Sparse infill pattern");
@@ -3925,196 +4197,6 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
-    def = this->add("pellet_ers_mode", coBool);
-    def->label = L("Pellet extruder mode");
-    def->tooltip = L(
-        "Enable this for pellet/screw extruders.\n\n"
-        "When enabled, Extrusion Rate Smoothing is applied across ALL flow transitions, "
-        "including travel moves, retracts, and any discontinuity in the extrusion path. "
-        "The standard ERS only smooths within continuous extrusion segments and assumes "
-        "pressure drops to zero after a travel move > 3mm.\n\n"
-        "Pellet extruders have high mechanical inertia in the screw and molten material "
-        "in the barrel, so pressure persists through gaps. This mode removes the 3mm gap "
-        "limit and treats the entire layer as one continuous flow segment.\n\n"
-        "Enabling this unlocks additional pellet-specific settings:\n"
-        "• ERS travel threshold — minimum travel distance that triggers ramp-up/down\n"
-        "• ERS ramp profile — feedrate curve shape (Linear, Sqrt, Exponential)\n"
-        "• ERS deceleration slope — separate slope for ramp-down\n"
-        "• ERS minimum flow rate — volumetric rate at ramp boundaries\n\n"
-        "Requires 'Extrusion rate smoothing' > 0 to have any effect."
-    );
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionBool(false));
-
-    def = this->add("pellet_ers_travel_threshold_mm", coFloat);
-    def->label = L("ERS travel threshold");
-    def->tooltip = L(
-        "Minimum travel move length (in mm) that triggers ramp-up/ramp-down in Pellet ERS mode.\n\n"
-        "Travel moves shorter than this threshold are treated as continuous extrusion - "
-        "no ramp-up or ramp-down is applied because the extruder pressure hasn't decayed significantly. "
-        "This prevents unnecessary feedrate variations on small gaps between infill lines or close features.\n\n"
-        "Recommended values:\n"
-        "• 0mm: Always apply ramp-up/down (safest for large pressure changes)\n"
-        "• 3-5mm: Good balance for most pellet extruders (default)\n"
-        "• 10mm+: Aggressive - only ramp on large travels (requires fast pressure response)\n\n"
-        "Only affects Pellet ERS mode."
-    );
-    def->sidetext = L("mm");
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(3.0));
-    def->min = 0;
-    def->max = 100;
-
-    def = this->add("pellet_ers_ramp_profile", coEnum);
-    def->label = L("ERS ramp profile");
-    def->tooltip = L(
-        "Shape of the feedrate curve during ramp-up and ramp-down in Pellet ERS mode.\n\n"
-        "• Sqrt (recommended): kinematic law v² = v₀² + 2as — the ONLY profile with "
-        "constant flow acceleration, exactly equal to the configured slope, along the "
-        "whole ramp. Shortest possible ramp that respects the slope limit, and the only "
-        "shape for which the pressure time constant compensation is exact. Use this for "
-        "both calibration and production.\n\n"
-        "• Linear: linear feedrate over distance. The effective slope is halved "
-        "internally to keep the instantaneous peak within the configured limit, so ramps "
-        "are ~2x longer than Sqrt. Keep as a control experiment only.\n\n"
-        "• Exponential: not recommended — even with the internal 3x slope reduction the "
-        "local peak still exceeds the configured limit, and the ramp never exactly "
-        "reaches the target rate.\n\n"
-        "Only affects Pellet ERS mode."
-    );
-    def->enum_keys_map = &ConfigOptionEnum<PelletERSRampProfile>::get_enum_values();
-    def->enum_values.push_back("linear");
-    def->enum_values.push_back("sqrt");
-    def->enum_values.push_back("exponential");
-    def->enum_labels.push_back(L("Linear"));
-    def->enum_labels.push_back(L("Sqrt (kinematic)"));
-    def->enum_labels.push_back(L("Exponential"));
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionEnum<PelletERSRampProfile>(PelletERSRampProfile::Sqrt));
-
-    def = this->add("pellet_ers_deceleration_slope", coFloat);
-    def->label = L("ERS deceleration slope");
-    def->tooltip = L(
-        "Separate volumetric extrusion rate slope for ALL flow decelerations: boundary "
-        "ramp-downs before travels AND internal slowdowns (overhangs, slower features, "
-        "width changes).\n\n"
-        "When set to 0, decelerations use the same slope as accelerations "
-        "(the main 'Extrusion rate smoothing' value).\n\n"
-        "The pressurize/release asymmetry is a property of the screw: residual pressure "
-        "in the barrel makes the flow decay slower than it builds up, so the deceleration "
-        "slope is typically LOWER than the main slope.\n\n"
-        "Reference values:\n"
-        "• 0: symmetric response (start here, sweep only if the seam shows residual "
-        "defects with a calibrated main slope)\n"
-        "• 0.3–0.7 × main slope: typical range for screw extruders\n\n"
-        "Only affects Pellet ERS mode."
-    );
-    def->sidetext = u8"mm³/s²";
-    def->min = 0;
-    def->max = 500;
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(0));
-
-    def = this->add("pellet_ers_min_rate", coFloat);
-    def->label = L("ERS minimum flow rate");
-    def->tooltip = L(
-        "Minimum volumetric extrusion rate at the start of a ramp-up "
-        "and at the end of a ramp-down, in mm³/s.\n\n"
-        "This is the flow rate the extruder starts from after a travel move "
-        "(ramp-up) or decelerates to before a travel move (ramp-down). "
-        "A higher value reduces the initial slow phase but may cause blobs "
-        "if set above the extruder's minimum reliable flow.\n\n"
-        "Only affects Pellet ERS mode."
-    );
-    def->sidetext = u8"mm³/s";
-    def->min = 0.1;
-    def->max = 50;
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(0.5));
-
-    def = this->add("pellet_ers_rampup_flow", coPercent);
-    def->label = L("ERS ramp-up flow");
-    def->tooltip = L(
-        "Extrusion amount multiplier applied along the ERS ramp-up zones (Pellet mode).\n\n"
-        "The feedrate ramp alone cannot rebuild the screw pressure: while the commanded flow "
-        "rises, part of the extruded material charges the melt reservoir instead of forming "
-        "the bead, leaving the start of the path under-extruded (visible at the seam).\n"
-        "Values above 100% feed extra material during ramp-up so the pressure builds faster "
-        "and the bead stays at nominal volume.\n\n"
-        "With the Sqrt ramp profile the flow acceleration is constant along the ramp, so a "
-        "constant percentage is the physically correct compensation.\n\n"
-        "Reference values:\n"
-        "• 100%: no trim (recommended starting point — calibrate the pressure time "
-        "constant τ first, this trim is only for the residual)\n"
-        "• 105–130%: typical trim if some under-extrusion remains at path starts after "
-        "calibrating τ\n"
-        "• >150%: suspicious — usually means τ is set too low, recalibrate τ instead\n\n"
-        "Requires relative extruder addressing. 100% = no compensation."
-    );
-    def->sidetext = "%";
-    def->min = 10;
-    def->max = 300;
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionPercent(100));
-
-    def = this->add("pellet_ers_rampdown_flow", coPercent);
-    def->label = L("ERS ramp-down flow");
-    def->tooltip = L(
-        "Extrusion amount multiplier applied along the ERS ramp-down zones (Pellet mode).\n\n"
-        "During ramp-down the melt reservoir keeps pushing material out while the commanded "
-        "flow decreases, leaving the end of the path over-extruded (visible at the seam).\n"
-        "Values below 100% feed less material during ramp-down, letting the stored pressure "
-        "supply the missing volume so the bead stays nominal.\n\n"
-        "With the Sqrt ramp profile the flow deceleration is constant along the ramp, so a "
-        "constant percentage is the physically correct compensation.\n\n"
-        "Reference values:\n"
-        "• 100%: no trim (recommended starting point — calibrate the pressure time "
-        "constant τ first, this trim is only for the residual)\n"
-        "• 60–90%: typical trim if some over-extrusion remains at path ends after "
-        "calibrating τ\n"
-        "• <50%: suspicious — usually means τ is set too low, recalibrate τ instead\n\n"
-        "Requires relative extruder addressing. 100% = no compensation."
-    );
-    def->sidetext = "%";
-    def->min = 10;
-    def->max = 300;
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionPercent(100));
-
-    def = this->add("pellet_ers_pressure_tau", coFloat);
-    def->label = L("ERS pressure time constant");
-    def->tooltip = L(
-        "Time constant τ of the melt pressure reservoir (screw + barrel + nozzle), in seconds. "
-        "0 = disabled.\n\n"
-        "When set, the extruded amount inside ERS ramps is compensated point by point with "
-        "the first-order model: E_scale = 1 ± τ·slope/Q. During ramp-up extra material "
-        "charges the reservoir, during ramp-down the stored pressure supplies part of the "
-        "bead. The compensation automatically adapts to the configured slope and to the "
-        "position along the ramp (stronger near the minimum flow rate).\n\n"
-        "τ is a physical property of the machine/material/nozzle: calibrate it once per "
-        "nozzle (expect it to grow steeply as the nozzle gets smaller) and it stays valid "
-        "for any slope. The ramp-up/ramp-down flow percentages act as an additional trim "
-        "on top of this compensation for what the linear model does not capture "
-        "(shear-thinning, screw feed non-linearity).\n\n"
-        "Reference values:\n"
-        "• 0: disabled (no compensation)\n"
-        "• 0.05–0.15 s: typical starting range for large nozzles (4–8 mm); the ORNL BAAM "
-        "extruder was measured at τ ≈ 0.06–0.09 s\n"
-        "• 0.2–1 s: expected range for small nozzles (1–2 mm), where the flow resistance "
-        "is much higher\n"
-        "Calibration: sweep 0 → 0.5 s (step 0.005) on a seam tower and pick the height "
-        "where the seam under/over-extrusion disappears.\n\n"
-        "Physical limit: when τ × slope exceeds the ERS minimum flow rate, the ramp-down "
-        "tail would require negative extrusion (suction) and the compensation saturates. "
-        "Keep τ ≤ min_rate/slope, or raise the minimum flow rate / lower the slope.\n\n"
-        "Requires relative extruder addressing. Only affects Pellet ERS mode."
-    );
-    def->sidetext = "s";
-    def->min = 0;
-    def->max = 10;
-    def->mode = comAdvanced;
-    def->set_default_value(new ConfigOptionFloat(0));
-
     def = this->add("fan_min_speed", coFloats);
     def->label = L("Fan speed");
     def->tooltip = L("Minimum speed for part cooling fan.");
@@ -4635,18 +4717,25 @@ void PrintConfigDef::init_fff_params()
     def = this->add("seam_position", coEnum);
     def->label = L("Seam position");
     def->category = L("Quality");
-    def->tooltip = L("The start position to print each part of outer wall.");
+    def->tooltip = L("The start position to print each part of outer wall. "
+                     "\"Minimum travels\" plans the whole layer to travel as little as possible and gives up "
+                     "the cosmetic seam for it: each wall loop opens where the toolhead already is, the last "
+                     "wall of an island ends where its infill begins (with Route infill as one chain), islands "
+                     "are visited looking ahead to where the next layer starts, and supports are printed "
+                     "inside that tour instead of before the islands. The scarf joint is not used.");
     def->enum_keys_map = &ConfigOptionEnum<SeamPosition>::get_enum_values();
     def->enum_values.push_back("nearest");
     def->enum_values.push_back("aligned");
     def->enum_values.push_back("aligned_back");
     def->enum_values.push_back("back");
     def->enum_values.push_back("random");
+    def->enum_values.push_back("minimum_travels");
     def->enum_labels.push_back(L("Nearest"));
     def->enum_labels.push_back(L("Aligned"));
     def->enum_labels.push_back(L("Aligned back"));
     def->enum_labels.push_back(L("Back"));
     def->enum_labels.push_back(L("Random"));
+    def->enum_labels.push_back(L("Minimum travels"));
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionEnum<SeamPosition>(spAligned));
 
@@ -4667,7 +4756,10 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("seam_slope_type", coEnum);
     def->label = L("Scarf joint seam (beta)");
-    def->tooltip = L("Use scarf joint to minimize seam visibility and increase seam strength.");
+    def->tooltip = L("Use scarf joint to minimize seam visibility and increase seam strength. "
+                     "Note: with Seam position = Minimum travels the scarf is not used - the seam is placed "
+                     "for travel, not for looks, and on the last wall the taper would end it short of the "
+                     "junction with the infill and put back the travel the policy exists to remove.");
     def->enum_keys_map = &ConfigOptionEnum<SeamScarfType>::get_enum_values();
     def->enum_values.push_back("none");
     def->enum_values.push_back("external");
@@ -4935,6 +5027,174 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloats { 26.7f });
 
+    // Ginger: pellet screw law (GCode/PelletScrewLaw). Filament options: the characterization depends on the material and
+    // on the nozzle (one filament profile per nozzle), the two scales on the material state (moisture, lot).
+    def = this->add("screw_law_enable", coBools);
+    def->label = L("Pellet screw law");
+    def->tooltip = L("Pellet screw extruder: every extrusion run gets a restart (injection that refills the screw after a stop) "
+                     "and an end (taper and coasting on the material still flowing), followed by a short pause and a vertical "
+                     "exit. Replaces the pellet ERS. When on, the law takes over the settings it replaces (greyed out, listed "
+                     "in the G-code header as screw_law_takeover): retraction and extra restart length 0, wipe off (also on "
+                     "loops and before external loops), Normal lift at every stop with z-hop at least the exit hop, no lift "
+                     "above / below limits, firmware retraction off, scarf seam off, ironing off, pressure advance 0, "
+                     "Orca extrusion rate smoothing off.");
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionBools { false });
+
+    def = this->add("screw_law_restart_scale", coFloats);
+    def->label = L("Restart");
+    def->tooltip = L("Material-state correction of the restart injection (1 = the characterized material). "
+                     "Raise it when the bead starts thin after a stop (moist material: about 1.5), lower it when the start "
+                     "is fat.");
+    def->sidetext = "×";
+    def->min = 0.3;
+    def->max = 3.0;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionFloats { 1. });
+
+    def = this->add("screw_law_coast_scale", coFloats);
+    def->label = L("Coasting");
+    def->tooltip = L("Material-state correction of the coasting at the end of a run (1 = the characterized material). "
+                     "Raise it when the end of the bead is fat or leaves a drop (moist material: about 1.2), lower it when "
+                     "the end is thin.");
+    def->sidetext = "×";
+    def->min = 0.3;
+    def->max = 3.0;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionFloats { 1. });
+
+    def = this->add("screw_law_anchor", coFloats);
+    def->label = L("Anchor");
+    def->tooltip = L("Volume the screw injects with the head still at every restart, before the bead starts (0 = from the "
+                     "screw characterization). It covers the time the nozzle takes to come back to pressure: raise it when "
+                     "the first millimetres after a restart stay empty and the bead gets fat further on. It is part of the "
+                     "restart volume, never added to it (at most the whole restart). Small nozzles need more than the "
+                     "characterization gives: 1.5 mm nozzle about 30 mm³.");
+    def->sidetext = "mm³";
+    def->min = 0.;
+    def->max = 100.;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionFloats { 0. });
+
+    def = this->add("screw_law_short_run_min_speed", coFloats);
+    def->label = L("Short runs minimum speed");
+    def->tooltip = L("A run between two stops too short for the whole restart and the whole end of the screw is printed "
+                     "slower, at the highest speed where both fit, but never below this speed (0 = off: short runs keep the "
+                     "slicer speed and the law cuts their end short).");
+    def->sidetext = "mm/s";
+    def->min = 0.;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionFloats { 0. });
+
+    def = this->add("screw_law_flow_slope", coFloats);
+    def->label = L("Flow change slope");
+    def->tooltip = L("Smooths the speed changes inside a run (overhang slowdown, a change of feature) with the extrusion rate "
+                     "smoothing: the flow commanded to the screw changes by at most this many mm³/s per second. The slowdown "
+                     "comes before the slower stretch, the speed-up after it. The stops stay with the law: no ramp across them, "
+                     "the restart and the end are designed as without this setting. Smoothing segment length and Apply only "
+                     "on external features (Speed > Advanced) apply. 0 = off.");
+    def->sidetext = u8"mm³/s²";
+    def->min = 0.;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats { 0. });
+
+    def = this->add("screw_law_parameters", coStrings);
+    def->label = L("Screw characterization");
+    def->tooltip = L("Characterization of the screw, the nozzle and the material (JSON: machine, model, coef, knobs, stop, "
+                     "short_runs sections), measured with the screw identification tests. The default is the 3 mm nozzle "
+                     "with dry PETG.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionStrings { R"LAW({
+ "version": "law_general 2026-10-18 (kappa 0.65, ke_wall 0.93/-0.08, stop exit)",
+ "machine": {
+  "eta": 0.984,
+  "q_max": 520.0,
+  "icv": 30.0,
+  "icv_frac": 0.6,
+  "l_stand": 0.05,
+  "print_acc": 500.0,
+  "e_acc": 3000.0,
+  "end_dt": 0.001,
+  "dt_coast": 0.025,
+  "pause_s": 0.3,
+  "end_from_state": false,
+  "stop_travel_mm": 10.0,
+  "first_stop_s": 5.0,
+  "sim_dt": 0.002,
+  "z_max_v": 7.0,
+  "z_max_a": 100.0,
+  "travel_acc_default": 2500.0,
+  "max_extrude_only_e": 100.0,
+  "max_cross_section": 150.0,
+  "tail_speed_tol": 0.01,
+  "end_taper_n0_margin": 0.95,
+  "end_taper_mults": [
+   1.0,
+   1.25,
+   1.5,
+   2.0,
+   2.5,
+   3.0,
+   4.0
+  ]
+ },
+ "model": {
+  "k100": 555.52,
+  "n": 0.1,
+  "r100": 0.999,
+  "tau_f": 0.1756,
+  "k2": 24.434,
+  "n2": 0.7913,
+  "tau2": 2.452,
+  "lam": 0.0915
+ },
+ "coef": {
+  "c_f": 1.144,
+  "c_s": 1.6104,
+  "x_e": 1.6464,
+  "c_v": 1.0933,
+  "L_B": 1.0456,
+  "a_0": 302.4047,
+  "a_e": 0.5418,
+  "c_b": 0.2825,
+  "q_0": 132.2394,
+  "c_L": 0.3682,
+  "c_g": 0.5209,
+  "T_t": 0.2,
+  "v_floor": 2.0,
+  "T_cmax": 3.0,
+  "anchor_cap_A": 16.863576874597992,
+  "anchor_max_cmd": 99.0,
+  "creep_cap_A": 10.0,
+  "fit_total": true,
+  "coast_floor_rel": 0.4,
+  "end_coarse_v": 4.0,
+  "end_seg_min": 0.055
+ },
+ "knobs": {
+  "kr_0": 0.65,
+  "kr_1": 0.0,
+  "ke_0": 0.76,
+  "ke_1": 0.0,
+  "q_ref": 200.0,
+  "clamp_min": 0.6,
+  "clamp_max": 1.6,
+  "ke_wall_0": 0.93,
+  "ke_wall_1": -0.08
+ },
+ "stop": {
+  "reverse_mm3": 0.0,
+  "reverse_time_s": 0.25,
+  "exit_mm": 10.0,
+  "exit_hop_mm": 1.0,
+  "exit_speed_mm_s": 500.0
+ },
+ "short_runs": {
+  "policy": "B",
+  "k_r_trunc": -1.0
+ }
+})LAW" });
+
     def = this->add("minimum_sparse_infill_area", coFloat);
     def->label = L("Minimum sparse infill threshold");
     def->category = L("Strength");
@@ -4943,6 +5203,28 @@ void PrintConfigDef::init_fff_params()
     def->min = 0;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(15));
+
+    // Ginger: la regola inversa di minimum_sparse_infill_area. Con un ugello sopra il millimetro un
+    // "layer solido" largo uno o due cordoni non e' un pavimento, e' un cordolo: non sostiene la pelle
+    // sopra di lui in modo apprezzabile, ma resta un'area separata da raggiungere - cioe' un travel, e a
+    // questa scala un travel sopra materiale gia' posato e' un rischio di collisione (vedi docs/ginger/DFM.md,
+    // fatti 5 e 6). Misurato su una figura scolpita: 277 macchie di solid su 949 non toccano nessun top e
+    // NESSUNA supera i due cordoni di larghezza.
+    def = this->add("minimum_solid_infill_width", coFloatOrPercent);
+    def->label = L("Minimum internal solid infill width");
+    def->category = L("Strength");
+    def->tooltip = L("Internal solid infill regions narrower than this and not touching a top surface of "
+                     "their own layer are filled with sparse infill instead. With a large nozzle a solid "
+                     "region one or two extrusions wide does not act as a floor for the skin above, but it "
+                     "still costs a separate area to travel to. Expressed as a % it is computed over the "
+                     "internal solid infill line width, so the threshold is a number of extrusions. "
+                     "Set to 0 to disable.");
+    def->sidetext = L("mm or %");
+    def->ratio_over = "internal_solid_infill_line_width";
+    def->min = 0;
+    def->max_literal = 20;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloatOrPercent(0, false));
 
     def = this->add("solid_infill_filament", coInt);
     def->gui_type = ConfigOptionDef::GUIType::i_enum_open;
@@ -7073,9 +7355,21 @@ void PrintConfigDef::init_sla_params()
 void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &value)
 {
     //BBS: handle legacy options
-    if (opt_key == "connect_infill_polygons") {
-        // Ginger: renamed to single_path_mode (the feature now fuses wall+infill+solid into one path).
-        opt_key = "single_path_mode";
+    if (opt_key == "connect_infill_polygons" || opt_key == "single_path_mode") {
+        // Ginger: connect_infill_polygons -> single_path_mode (2026-07) -> continuous_path_mode
+        // (2026-09-08): the feature guarantees one continuous path per island, whatever the
+        // nozzle or material; old 3MF, presets and G-code keep loading through this alias.
+        opt_key = "continuous_path_mode";
+    } else if (opt_key == "single_path_wall_ribs" || opt_key == "continuous_path_wall_ribs") {
+        // Ginger (2026-09-26): i rib non dipendono piu' dal percorso continuo, quindi il prefisso
+        // continuous_path_ e' caduto. Entrambi i nomi precedenti restano leggibili.
+        opt_key = "wall_ribs";
+    } else if (opt_key == "single_path_wall_rib_max_length" || opt_key == "continuous_path_wall_rib_max_length") {
+        opt_key = "wall_rib_max_length";
+    } else if (opt_key == "single_path_infill_as_wall") {
+        opt_key = "continuous_path_infill_as_wall";
+    } else if (opt_key == "single_path_infill_ring_always") {
+        opt_key = "continuous_path_infill_ring_always";
     } else if (opt_key == "enable_wipe_tower") {
         opt_key = "enable_prime_tower";
     } else if (opt_key == "wipe_tower_width") {
@@ -7138,6 +7432,8 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
     } else if (opt_key == "support_base_pattern" && value == "none") {
         value = "hollow";
     } else if (opt_key == "different_settings_to_system") {
+        // Ginger tech debt (2026-10-20): removed keys (handle_legacy -> "") leave empty ";;" entries, and ReplaceString
+        // also hits keys that contain a renamed one. Fix = split / map / drop empties / rejoin. Notes: Drive ginger-screw-dynamics/docs/TECH_DEBT.md
         std::string copy_value = value;
         copy_value.erase(std::remove(copy_value.begin(), copy_value.end(), '\"'), copy_value.end()); // remove '"' in string
         std::set<std::string> split_keys = SplitStringAndRemoveDuplicateElement(copy_value, ";");
@@ -7224,6 +7520,11 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         "internal_bridge_support_thickness","extruder_clearance_max_radius", "top_area_threshold", "reduce_wall_solid_infill","filament_load_time","filament_unload_time",
         "smooth_coefficient", "overhang_totally_speed", "silent_mode",
         "overhang_speed_classic",
+        // Ginger (2026-10-03): the pellet ramp shape is now the physical RampLaw (ex "sqrt").
+        "pellet_ers_ramp_profile",
+        // Ginger (2026-10-20): the pellet ERS was removed, replaced by the pellet screw law (filament "Screw law").
+        "pellet_ers_mode", "pellet_ers_travel_threshold_mm", "pellet_ers_deceleration_slope", "pellet_ers_min_rate",
+        "pellet_ers_rampup_flow", "pellet_ers_rampdown_flow", "pellet_ers_pressure_tau",
     };
 
     if (ignore.find(opt_key) != ignore.end()) {
@@ -7269,6 +7570,35 @@ void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
             config.set_key_value("thumbnails", new ConfigOptionString(thumbnails_str));
         }
     }
+
+    // Ginger (2026-09-19): connect_infill si e' staccata da continuous_path_mode. Fino a ieri il modo
+    // implicava la connessione, quindi ogni profilo, 3MF o G-code che lo ha acceso deve continuare a
+    // connettere: se la chiave nuova non c'e', la si eredita dal modo. Senza questo, aprire un progetto
+    // vecchio darebbe un riempimento non connesso senza che nulla lo spieghi.
+    // 2026-09-27: il modo e' stato tolto del tutto. Il resto di quello che faceva e' il router
+    // dell'infill (route_infill) e la politica minimum_travels di seam_position (seam, muri, isole,
+    // support). Il modo SPEGNEVA seam_position nella GUI e ne ignorava il valore: acceso, la seam si
+    // comportava gia' come minimum_travels qualunque cosa ci fosse scritto (vedi SeamPlacer::place_seam),
+    // quindi il valore scritto nel file si sovrascrive. Poi la chiave sparisce: nessuna classe di config
+    // la legge e al prossimo salvataggio non c'e' piu'.
+    if (config.has("continuous_path_mode")) {
+        const bool cp = config.opt_bool("continuous_path_mode");
+        if (! config.has("connect_infill"))
+            config.set_key_value("connect_infill", new ConfigOptionBool(cp));
+        if (! config.has("solid_infill_as_top"))
+            config.set_key_value("solid_infill_as_top", new ConfigOptionBool(cp));
+        if (! config.has("route_infill"))
+            config.set_key_value("route_infill", new ConfigOptionBool(cp));
+        if (cp)
+            config.set_key_value("seam_position", new ConfigOptionEnum<SeamPosition>(spMinimumTravels));
+        config.erase("continuous_path_mode");
+    }
+    // Ginger (2026-10-02): connect_infill valeva anche per top, bottom e solido interno. Chi lo aveva acceso
+    // (o lo eredita dal modo, sopra) continua a connettere anche le superfici.
+    if (config.has("connect_infill") && ! config.has("connect_top_surface"))
+        config.set_key_value("connect_top_surface", new ConfigOptionBool(config.opt_bool("connect_infill")));
+    if (config.has("connect_infill") && ! config.has("connect_bottom_surface"))
+        config.set_key_value("connect_bottom_surface", new ConfigOptionBool(config.opt_bool("connect_infill")));
 
     if (config.has("wiping_volumes_matrix") && !config.has("wiping_volumes_use_custom_matrix")) {
         // This is apparently some pre-2.7.3 config, where the wiping_volumes_matrix was always used.
@@ -8226,9 +8556,8 @@ CLIMiscConfigDef::CLIMiscConfigDef()
     def->label = L("Parameter sweep");
     def->tooltip = L("Layer-by-layer parameter sweep for calibration, format \"parameter:start:end:step\". "
                      "The value starts at 'start', changes by 'step' at every layer and holds once 'end' is reached. "
-                     "Supported parameters: retraction_length, retraction_speed, deretraction_speed, retract_restart_extra, "
-                     "max_volumetric_extrusion_rate_slope, pellet_ers_deceleration_slope, pellet_ers_min_rate, "
-                     "pellet_ers_ramp_profile (0=linear 1=sqrt 2=exponential).");
+                     "Supported parameters: screw_law_restart_scale, screw_law_coast_scale, screw_law_anchor (pellet screw law), "
+                     "retraction_length, retraction_speed, deretraction_speed, retract_restart_extra, wipe_distance, wipe_speed.");
     def->cli = "sweep";
     def->cli_params = "\"parameter:start:end:step\"";
     def->set_default_value(new ConfigOptionString(""));

@@ -172,8 +172,18 @@ inline bool is_auto(SupportType stype)
     return std::set<SupportType>{stNormalAuto, stTreeAuto}.count(stype) != 0;
 };
 
+// Ginger: UNICA lista autorevole dei pattern che il connettore del riempimento sa unire in un
+// percorso solo. La usano sia la generazione (Fill.cpp) sia la GUI, che su questa base spegne
+// "Connect infill" dove non funzionerebbe. Tenerla in un posto solo e' il punto: duplicarla
+// significa che il giorno che si aggiunge un pattern l'interfaccia mente.
+// Dipende anche da fill_multiline (2026-09-28): il lightning si connette solo a 2 linee (vedi la
+// definizione).
+bool infill_pattern_can_connect(InfillPattern pattern, int multiline);
+
 enum SeamPosition {
-    spNearest, spAligned, spAlignedBack, spRear, spRandom
+    // Ginger: spMinimumTravels e' in fondo perche' il valore numerico e' l'indice di
+    // serializzazione nei profili; aggiungere in mezzo rinominerebbe le scelte salvate.
+    spNearest, spAligned, spAlignedBack, spRear, spRandom, spMinimumTravels
 };
 
 // Orca
@@ -205,6 +215,14 @@ enum EnableExtraBridgeLayer {
 enum GapFillTarget {
      gftEverywhere, gftTopBottom, gftNowhere
  };
+
+// Ginger: what the overhang of a wall is measured on. Ordered from the most to the least lenient: when the regions
+// of one layer disagree, the layer is measured with the highest value.
+enum OverhangMeasuredOn {
+    omoOutline,     // the slice outline of the layer below (Orca): a wall leaning into the part is never an overhang
+    omoAllLines,    // the beads printed on the layer below, sparse infill included
+    omoWallsSolid,  // the walls and the solid infill printed on the layer below
+};
 
 
 enum LiftType {
@@ -350,13 +368,6 @@ enum class GCodeThumbnailsFormat {
     PNG, JPG, QOI, BTT_TFT, ColPic
 };
 
-// Pellet ERS ramp profile shape for feedrate interpolation during ramp-up/ramp-down.
-enum class PelletERSRampProfile {
-    Linear,      // f(t) = f_start + (f_end - f_start) * t
-    Sqrt,        // f(t) = sqrt(f_start² + (f_end² - f_start²) * t)  — kinematic model
-    Exponential, // f(t) = f_end - (f_end - f_start) * exp(-3t)      — first-order response
-};
-
 enum CounterboreHoleBridgingOption {
     chbNone, chbBridges, chbFilled
 };
@@ -476,6 +487,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(CounterboreHoleBridgingOption)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(PrintHostType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(WipeTowerWallType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(PerimeterGeneratorType)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(OverhangMeasuredOn)
 
 #undef CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS
 
@@ -812,6 +824,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     PrintObjectConfig,
 
     ((ConfigOptionFloat,               brim_object_gap))
+    ((ConfigOptionBool,                brim_connect))
+    ((ConfigOptionFloat,               brim_min_length))
     ((ConfigOptionEnum<BrimType>,      brim_type))
     ((ConfigOptionFloat,               brim_width))
     ((ConfigOptionFloat,               brim_ears_detection_length))
@@ -1013,9 +1027,21 @@ PRINT_CONFIG_CLASS_DEFINE(
     // Orca:
     ((ConfigOptionFloatOrPercent,                infill_combination_max_layer_height))
     ((ConfigOptionInt,                  fill_multiline))
-    ((ConfigOptionBool,                 single_path_mode))
-    ((ConfigOptionBool,                 single_path_wall_ribs))
-    ((ConfigOptionFloat,                single_path_wall_rib_max_length))
+    ((ConfigOptionBool,                 connect_infill))
+    ((ConfigOptionBool,                 connect_top_surface))
+    ((ConfigOptionBool,                 connect_bottom_surface))
+    ((ConfigOptionBool,                 concentric_even_beads))
+    ((ConfigOptionFloatOrPercent,       concentric_max_bead_width))
+    ((ConfigOptionFloatOrPercent,       concentric_min_hairpin_width))
+    ((ConfigOptionInt,                  concentric_band_beads))
+    ((ConfigOptionBool,                 surface_start_at_wall))
+((ConfigOptionBool,                 route_infill))
+    ((ConfigOptionBool,                 solid_infill_as_top))
+    ((ConfigOptionBool,                 wall_rib_seam))
+    ((ConfigOptionBool,                 wall_ribs))
+    ((ConfigOptionFloat,                wall_rib_max_length))
+    ((ConfigOptionBool,                 continuous_path_infill_as_wall))
+    ((ConfigOptionBool,                 continuous_path_infill_ring_always))
     // Ironing options
     ((ConfigOptionEnum<IroningType>, ironing_type))
     ((ConfigOptionEnum<InfillPattern>, ironing_pattern))
@@ -1034,6 +1060,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionInt, wall_loops))
     ((ConfigOptionBool, alternate_extra_wall))
     ((ConfigOptionFloat, minimum_sparse_infill_area))
+    ((ConfigOptionFloatOrPercent, minimum_solid_infill_width))
     ((ConfigOptionInt, solid_infill_filament))
     ((ConfigOptionFloatOrPercent, internal_solid_infill_line_width))
     ((ConfigOptionFloat, internal_solid_infill_speed))
@@ -1049,6 +1076,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloatOrPercent,       overhang_2_4_speed))
     ((ConfigOptionFloatOrPercent,       overhang_3_4_speed))
     ((ConfigOptionFloatOrPercent,       overhang_4_4_speed))
+    // Ginger
+    ((ConfigOptionEnum<OverhangMeasuredOn>, overhang_measured_on))
     ((ConfigOptionBool,                 only_one_wall_top))
 
     //SoftFever
@@ -1186,14 +1215,6 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,               max_volumetric_extrusion_rate_slope))
     ((ConfigOptionFloat,               max_volumetric_extrusion_rate_slope_segment_length))
     ((ConfigOptionBool,               extrusion_rate_smoothing_external_perimeter_only))
-    ((ConfigOptionBool,               pellet_ers_mode))
-    ((ConfigOptionFloat,              pellet_ers_travel_threshold_mm))
-    ((ConfigOptionEnum<PelletERSRampProfile>, pellet_ers_ramp_profile))
-    ((ConfigOptionFloat,              pellet_ers_deceleration_slope))
-    ((ConfigOptionFloat,              pellet_ers_min_rate))
-    ((ConfigOptionPercent,            pellet_ers_rampup_flow))
-    ((ConfigOptionPercent,            pellet_ers_rampdown_flow))
-    ((ConfigOptionFloat,              pellet_ers_pressure_tau))
 
     
     ((ConfigOptionPercents,            retract_before_wipe))
@@ -1372,6 +1393,14 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloats,             slow_down_layer_time))
     ((ConfigOptionBools,              volume_based_cooling))
     ((ConfigOptionFloats,             cooling_time_per_cross_section))
+    // Ginger: pellet screw law (filament)
+    ((ConfigOptionBools,              screw_law_enable))
+    ((ConfigOptionFloats,             screw_law_restart_scale))
+    ((ConfigOptionFloats,             screw_law_coast_scale))
+    ((ConfigOptionFloats,             screw_law_anchor))
+    ((ConfigOptionFloats,             screw_law_short_run_min_speed))
+    ((ConfigOptionFloats,             screw_law_flow_slope))
+    ((ConfigOptionStrings,            screw_law_parameters))
     ((ConfigOptionBool,               spiral_mode))
     ((ConfigOptionBool,               spiral_mode_smooth))
     ((ConfigOptionFloatOrPercent,     spiral_mode_max_xy_smoothing))
