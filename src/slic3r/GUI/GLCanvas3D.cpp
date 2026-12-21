@@ -2838,7 +2838,7 @@ void GLCanvas3D::load_gcode_preview(const GCodeProcessorResult& gcode_result, co
         wxGetApp().get_mode(), only_gcode);
     m_gcode_viewer.get_moves_slider()->SetHigherValue(m_gcode_viewer.get_moves_slider()->GetMaxValue());
 
-    // Ginger: zona esclusa, per l'avviso (il piatto la disegna leggendo il suo G-code)
+    // Ginger: zona esclusa, per l'avviso
     m_exclusion_violation = gcode_result.exclusion_violation;
 
     if (wxGetApp().is_editor()) {
@@ -7271,6 +7271,9 @@ void GLCanvas3D::_render_objects(GLVolumeCollection::ERenderType type, bool with
             );
         }
         }
+        // Ginger: zone escluse del piatto corrente, per lo shader degli oggetti
+        if (wxGetApp().plater() != nullptr)
+            m_volumes.set_exclusion_volumes(wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_exclusion_volumes());
         if (m_requires_check_outside_state) {
             m_volumes.check_outside_state(build_volume, nullptr);
             m_requires_check_outside_state = false;

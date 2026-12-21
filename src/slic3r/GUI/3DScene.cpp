@@ -973,10 +973,22 @@ void GLVolumeCollection::render(GLVolumeCollection::ERenderType       type,
             shader->set_uniform("print_volume.type", static_cast<int>(m_print_volume.type));
             shader->set_uniform("print_volume.xy_data", m_print_volume.data);
             shader->set_uniform("print_volume.z_data", m_print_volume.zs);
+
+            // Ginger: anche la parte dentro una zona esclusa si scurisce (max 8, come nello shader)
+            const int exclusion_count = std::min<int>(int(m_exclusion_volumes.size()), 8);
+            shader->set_uniform("exclusion_volumes_count", exclusion_count);
+            for (int i = 0; i < exclusion_count; ++i) {
+                const std::string idx = "[" + std::to_string(i) + "]";
+                const Vec3f min = m_exclusion_volumes[i].min.cast<float>();
+                const Vec3f max = m_exclusion_volumes[i].max.cast<float>();
+                shader->set_uniform(("exclusion_volumes_min" + idx).c_str(), min);
+                shader->set_uniform(("exclusion_volumes_max" + idx).c_str(), max);
+            }
         }
         else {
             //use -1 ad a invalid type
             shader->set_uniform("print_volume.type", -1);
+            shader->set_uniform("exclusion_volumes_count", 0);
         }
         
         bool  enable_support;
