@@ -84,6 +84,8 @@ set(lisbslic3r_sources
     Brim.hpp
     BuildVolume.cpp
     BuildVolume.hpp
+    ExclusionVolumes.cpp
+    ExclusionVolumes.hpp
     calib.hpp
     Circle.cpp
     Circle.hpp

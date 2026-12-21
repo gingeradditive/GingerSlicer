@@ -147,7 +147,8 @@ std::map<int, std::string> cli_errors = {
     {CLI_OBJECT_COLLISION_IN_LAYER_PRINT, "Object conflicts were detected. Please verify the slicing of all plates in Ginger Slicer before uploading."},
     {CLI_SPIRAL_MODE_INVALID_PARAMS, "Some slicing parameters cannot work with Spiral Vase mode. Please solve the issue in Ginger Slicer before uploading."},
     {CLI_SLICING_ERROR, "Failed slicing the model. Please verify the slicing of all plates on Ginger Slicer before uploading."},
-    {CLI_GCODE_PATH_CONFLICTS, " G-code conflicts detected after slicing. Please make sure the 3mf file can be successfully sliced in the latest Ginger Slicer."}
+    {CLI_GCODE_PATH_CONFLICTS, " G-code conflicts detected after slicing. Please make sure the 3mf file can be successfully sliced in the latest Ginger Slicer."},
+    {CLI_GCODE_IN_EXCLUSION_VOLUME, "A G-code move ends inside an exclusion volume of the printer. The printer would stop the print there."}
 };
 
 typedef struct  _sliced_plate_info{
@@ -5197,6 +5198,22 @@ int CLI::run(int argc, char **argv)
                                     outfile = print_fff->export_gcode(outfile, gcode_result, nullptr);
                                     time_using_cache = time_using_cache + ((long long)Slic3r::Utils::get_current_time_utc() - temp_time);
                                     BOOST_LOG_TRIVIAL(info) << "export_gcode finished: time_using_cache update to " << time_using_cache << " secs.";
+
+                                    // Ginger: come nella GUI, un movimento in una zona esclusa blocca il risultato
+                                    if (gcode_result != nullptr && gcode_result->exclusion_violation.has_value()) {
+                                        const ExclusionViolation& v = *gcode_result->exclusion_violation;
+                                        sliced_plate_info.warning_message = (boost::format("plate %1%: a move ends inside exclusion volume %2% at layer %3% "
+                                            "(G-code line %4%: X%5$.2f Y%6$.2f Z%7$.2f); %8% moves in total.")
+                                            % (index + 1) % (v.volume_index + 1) % v.layer_id % v.gcode_id
+                                            % v.position.x() % v.position.y() % v.position.z() % v.count).str();
+                                        BOOST_LOG_TRIVIAL(error) << sliced_plate_info.warning_message;
+                                        boost::nowide::cerr << sliced_plate_info.warning_message << std::endl;
+                                        if (fs::exists(outfile))
+                                            fs::remove(outfile);
+                                        sliced_info.sliced_plates.push_back(sliced_plate_info);
+                                        record_exit_reson(outfile_dir, CLI_GCODE_IN_EXCLUSION_VOLUME, index+1, cli_errors[CLI_GCODE_IN_EXCLUSION_VOLUME], sliced_info);
+                                        flush_and_exit(CLI_GCODE_IN_EXCLUSION_VOLUME);
+                                    }
 
                                     //outfile_final = (dynamic_cast<Print*>(print))->print_statistics().finalize_output_path(outfile);
                                     //m_fff_print->export_gcode(m_temp_output_path, m_gcode_result, [this](const ThumbnailsParams& params) { return this->render_thumbnails(params); });

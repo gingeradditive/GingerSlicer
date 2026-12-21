@@ -2553,7 +2553,7 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
     , main_frame(main_frame)
     //BBS: add bed_exclude_area
     , config(Slic3r::DynamicPrintConfig::new_from_defaults_keys({
-        "printable_area", "bed_exclude_area", "bed_custom_texture", "bed_custom_model", "print_sequence",
+        "printable_area", "bed_exclude_area", "exclusion_volumes", "bed_custom_texture", "bed_custom_model", "print_sequence",
         "extruder_clearance_radius", "extruder_clearance_height_to_lid", "extruder_clearance_height_to_rod",
 		"nozzle_height", "skirt_type", "skirt_loops", "skirt_speed","min_skirt_length", "skirt_distance", "skirt_start_angle",
         "brim_width", "brim_object_gap", "brim_type", "nozzle_diameter", "single_extruder_multi_material", "preferred_orientation",
@@ -11608,6 +11608,12 @@ void Plater::on_config_change(const DynamicPrintConfig &config)
         }
         else if (opt_key == "bed_shape" || opt_key == "bed_custom_texture" || opt_key == "bed_custom_model") {
             bed_shape_changed = true;
+            update_scheduled = true;
+        }
+        // Ginger: le zone escluse cambiano quali oggetti sono stampabili
+        else if (opt_key == "exclusion_volumes") {
+            p->partplate_list.update_exclusion_volumes_status();
+            p->view3D->get_canvas3d()->requires_check_outside_state();
             update_scheduled = true;
         }
         else if (boost::starts_with(opt_key, "enable_prime_tower") ||

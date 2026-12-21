@@ -381,7 +381,9 @@ class GLCanvas3D
         SomethingNotShown,
         ObjectClashed,
         GCodeConflict,
-        ToolHeightOutside
+        ToolHeightOutside,
+        // Ginger: un movimento finisce in una zona esclusa
+        ToolpathInExclusionVolume
     };
 
     class RenderStats
@@ -573,6 +575,8 @@ private:
     bool m_camera_movement;
     //BBS: add toolpath outside
     bool m_toolpath_outside{ false };
+    // Ginger: primo movimento in una zona esclusa del G-code mostrato in anteprima
+    ExclusionViolationOpt m_exclusion_violation;
     ECursorType m_cursor_type;
     GLSelectionRectangle m_rectangle_selection;
 

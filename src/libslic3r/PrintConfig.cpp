@@ -498,6 +498,18 @@ void PrintConfigDef::init_common_params()
     def->gui_type = ConfigOptionDef::GUIType::one_string;
     def->set_default_value(new ConfigOptionPoints{ Vec2d(0, 0) });
 
+    // Ginger: zone escluse del volume di stampa (parallelepipedi), vedi ExclusionVolumes.hpp
+    def = this->add("exclusion_volumes", coStrings);
+    def->label = L("Exclusion volumes");
+    def->tooltip = L("Volumes of the build space the toolhead must not reach, for example because it would hit the frame. "
+        "Each volume is given by the machine coordinates of two opposite corners, \"xmin,ymin,zmin,xmax,ymax,zmax\"; separate volumes with a semicolon. "
+        "No move may end inside a volume; a point on a face is allowed. Objects inside a volume are not sliced. "
+        "To close a face on the edge of the build volume, put it beyond the edge, e.g. -9999 or 9999. Leave empty to disable.");
+    def->gui_flags = "serialized";
+    def->full_width = true;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionStrings());
+
     def = this->add("bed_custom_texture", coString);
     def->label = L("Bed custom texture");
     def->mode = comAdvanced;

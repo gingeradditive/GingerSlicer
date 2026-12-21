@@ -33,6 +33,7 @@
 #include "2DBed.hpp"
 #include "3DBed.hpp"
 #include "PartPlate.hpp"
+#include "libslic3r/ExclusionVolumes.hpp"
 #include "Camera.hpp"
 #include "GUI_Colors.hpp"
 #include "GUI_ObjectList.hpp"
@@ -831,6 +832,52 @@ void PartPlate::render_logo(bool bottom, bool render_cali)
 			}
 		}
 	}
+}
+
+// Ginger: le zone escluse si vedono solo quando qualcosa le tocca: un oggetto del piatto
+// (Prepare) o un movimento del G-code già calcolato (Preview).
+void PartPlate::render_exclusion_volumes(const Transform3d& view_matrix, bool force_default_color)
+{
+	if (force_default_color) // miniature
+		return;
+
+	const ExclusionVolumes volumes = get_exclusion_volumes();
+	if (volumes.empty())
+		return;
+
+	std::set<int> indices = get_colliding_exclusion_volumes();
+	if (m_slice_result_valid && m_gcode_result != nullptr && m_gcode_result->exclusion_violation.has_value()) {
+		const int index = m_gcode_result->exclusion_violation->volume_index;
+		if (index >= 0 && index < int(volumes.size()))
+			indices.insert(index);
+	}
+	if (indices.empty())
+		return;
+
+	GLShaderProgram* shader = wxGetApp().get_current_shader();
+	if (shader == nullptr)
+		return;
+
+	if (!m_exclusion_volume_model.is_initialized())
+		m_exclusion_volume_model.init_from(its_make_cube(1., 1., 1.));
+	m_exclusion_volume_model.set_color(ColorRGBA(1.f, 0.2f, 0.2f, 0.35f));
+
+	// Le facce messe oltre il volume (-9999/9999) si disegnano sul bordo del piatto.
+	const BoundingBoxf3 plate_box = get_build_volume();
+
+	glsafe(::glDepthMask(GL_FALSE));
+	for (int index : indices) {
+		BoundingBoxf3 box = volumes[index];
+		box.min = box.min.cwiseMax(plate_box.min);
+		box.max = box.max.cwiseMin(plate_box.max);
+		const Vec3d size = box.max - box.min;
+		if (size.x() <= 0. || size.y() <= 0. || size.z() <= 0.)
+			continue;
+		shader->set_uniform("view_model_matrix", view_matrix * Geometry::translation_transform(box.min) * Geometry::scale_transform(size));
+		m_exclusion_volume_model.render();
+	}
+	shader->set_uniform("view_model_matrix", view_matrix);
+	glsafe(::glDepthMask(GL_TRUE));
 }
 
 void PartPlate::render_exclude_area(bool force_default_color) {
@@ -2092,7 +2139,66 @@ bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* boundi
 			outside = false;
 	}
 
+	// Ginger: un oggetto che entra in una zona esclusa è trattato come fuori dal piatto.
+	// Il bounding box è conservativo, ma le zone sono in alto e il G-code viene comunque
+	// controllato a parte.
+	if (!outside) {
+		for (const BoundingBoxf3& volume : get_exclusion_volumes())
+			if (exclusion_volume_intersects(volume, instance_box)) {
+				outside = true;
+				break;
+			}
+	}
+
 	return outside;
+}
+
+ExclusionVolumes PartPlate::get_exclusion_volumes() const
+{
+	ExclusionVolumes volumes;
+	const DynamicPrintConfig* config = m_plater ? m_plater->config() : nullptr;
+	const ConfigOptionStrings* opt = config ? config->option<ConfigOptionStrings>("exclusion_volumes") : nullptr;
+	if (opt == nullptr || opt->values.empty())
+		return volumes;
+
+	// Le zone sono in coordinate macchina: nella scena ogni piatto ha la sua origine.
+	volumes = parse_exclusion_volumes(opt->values);
+	const Vec3d offset(m_origin.x(), m_origin.y(), 0.);
+	for (BoundingBoxf3& volume : volumes) {
+		volume.min += offset;
+		volume.max += offset;
+	}
+	return volumes;
+}
+
+std::set<int> PartPlate::get_colliding_exclusion_volumes() const
+{
+	std::set<int> indices;
+	const ExclusionVolumes volumes = get_exclusion_volumes();
+	if (volumes.empty() || m_model == nullptr)
+		return indices;
+
+	for (const std::pair<int, int>& item : obj_to_instance_set) {
+		if (item.first < 0 || item.first >= int(m_model->objects.size()))
+			continue;
+		ModelObject* object = m_model->objects[item.first];
+		if (item.second < 0 || item.second >= int(object->instances.size()))
+			continue;
+		const BoundingBoxf3 box = object->instance_convex_hull_bounding_box(item.second);
+		for (size_t i = 0; i < volumes.size(); ++i)
+			if (exclusion_volume_intersects(volumes[i], box))
+				indices.insert(int(i));
+	}
+	return indices;
+}
+
+void PartPlate::update_all_instances_exclude_status()
+{
+	// copia: update_instance_exclude_status non tocca obj_to_instance_set, ma meglio non
+	// dipenderne
+	const std::set<std::pair<int, int>> instances = obj_to_instance_set;
+	for (const std::pair<int, int>& item : instances)
+		update_instance_exclude_status(item.first, item.second);
 }
 
 //judge whether instance is intesected with plate or not
@@ -2752,6 +2858,8 @@ void PartPlate::render(const Transform3d& view_matrix, const Transform3d& projec
             render_background(force_background_color);
 
             render_exclude_area(force_background_color);
+
+            render_exclusion_volumes(view_matrix, force_background_color);
         }
 
         if (show_grid)
@@ -4403,6 +4511,13 @@ int PartPlateList::add_to_plate(int obj_id, int instance_id, int plate_id)
 }
 
 //reload all objects
+void PartPlateList::update_exclusion_volumes_status()
+{
+	for (PartPlate* plate : m_plate_list)
+		if (plate != nullptr)
+			plate->update_all_instances_exclude_status();
+}
+
 int PartPlateList::reload_all_objects(bool except_locked, int plate_index)
 {
 	int ret = 0;

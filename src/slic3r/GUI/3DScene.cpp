@@ -9,6 +9,7 @@
 #include "Camera.hpp"
 
 #include "libslic3r/BuildVolume.hpp"
+#include "libslic3r/ExclusionVolumes.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Geometry.hpp"
@@ -1075,6 +1076,8 @@ bool GLVolumeCollection::check_outside_state(const BuildVolume &build_volume, Mo
     const Pointfs& pp_bed_shape = curr_plate->get_shape();
     BuildVolume plate_build_volume(pp_bed_shape, build_volume.printable_height());
     const std::vector<BoundingBoxf3>& exclude_areas = curr_plate->get_exclude_areas();
+    // Ginger: un volume che entra in una zona esclusa si colora come fuori dal piatto
+    const ExclusionVolumes exclusion_volumes = curr_plate->get_exclusion_volumes();
 
     for (GLVolume* volume : this->volumes)
     {
@@ -1102,6 +1105,15 @@ bool GLVolumeCollection::check_outside_state(const BuildVolume &build_volume, Mo
                     break;
                 }
                 assert(state != BuildVolume::ObjectState::Below);
+
+                if (state == BuildVolume::ObjectState::Inside && !exclusion_volumes.empty()) {
+                    const BoundingBoxf3 bb = volume_bbox(*volume);
+                    for (const BoundingBoxf3& exclusion_volume : exclusion_volumes)
+                        if (exclusion_volume_intersects(exclusion_volume, bb)) {
+                            state = BuildVolume::ObjectState::Colliding;
+                            break;
+                        }
+                }
             }
 
             int64_t comp_id = ((int64_t)volume->composite_id.object_id << 32) | ((int64_t)volume->composite_id.instance_id);
