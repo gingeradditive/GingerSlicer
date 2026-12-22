@@ -500,8 +500,10 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   non-connectable sparse it kept acting on the surfaces with no way to turn it off). Per surface:
   concentric rings kept closed and fused, line patterns enterable from either end, patches under 2.5
   widths dropped, closed paths emitted as loops. The internal solid follows Connect top surface
-  (with Internal solid as top surface it is a top anyway). Migration: both inherit `connect_infill`, so
-  existing projects slice identically. Connect infill now means the SPARSE only.
+  (with Internal solid as top surface it is a top anyway). Migration: files with the old
+  `single_path_mode` / `continuous_path_mode` get both from it. `connect_infill` alone does not switch them on:
+  a user preset stores only what differs from its parent, so there a missing key means "as the parent".
+  Connect infill now means the SPARSE only.
 
 - **Even rings only** (`concentric_even_beads`, Strength › Top/bottom shells, 2026-10-09, default off; the only
   GUI knob since 2026-10-23: `concentric_max_bead_width` 170 %, `concentric_min_hairpin_width` 55 %,
