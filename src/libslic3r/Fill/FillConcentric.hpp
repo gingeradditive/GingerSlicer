@@ -6,8 +6,9 @@
 namespace Slic3r {
 
 // residuo al centro di un top concentrico (FillConcentric.cpp, find_concentric_centers / insert_center_hairpins)
-// dot_width > 0: a local maximum of Arachne (its single bead, kept as a point), printed as that bead if no hairpin fits
-struct ConcentricCenter { Vec2d c; Points contour; coord_t dot_width { 0 }; };
+// beads: the single beads of Arachne (local maxima, kept as points: position, width) this centre replaces, printed back
+// as those beads if no hairpin fits
+struct ConcentricCenter { Vec2d c; Points contour; std::vector<std::pair<Point, coord_t>> beads; };
 
 class FillConcentric : public Fill
 {
