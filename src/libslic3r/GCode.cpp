@@ -4182,13 +4182,8 @@ LayerResult GCode::process_layer(
                 return r->has_extrusions() && r->region().config().enable_overhang_speed;
             });
             if (enable_overhang_speed) {
-                // Ginger: one support per object layer, the strictest asked by its regions
-                OverhangMeasuredOn wall_support = omoOutline;
-                for (const LayerRegion *r : regions)
-                    if (r->has_extrusions() && r->region().config().enable_overhang_speed)
-                        wall_support = std::max(wall_support, r->region().config().overhang_measured_on.value);
                 m_extrusion_quality_estimator.prepare_for_new_layer(layer_to_print.original_object,
-                                                                    layer_to_print.object_layer, wall_support);
+                                                                    layer_to_print.object_layer);
             }
         }
     }
@@ -8164,7 +8159,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             
             ConfigOptionPercents         overhang_overlap_levels({90, 75, 50, 25, 13, 0});
             // Ginger: walls measured against what the layer below printed, bridges against its outline
-            const bool use_wall_support = is_perimeter(path.role()) && m_config.overhang_measured_on.value != omoOutline;
+            const OverhangMeasuredOn measured_on = is_perimeter(path.role()) ? m_config.overhang_measured_on.value : omoOutline;
 
             if (m_config.slowdown_for_curled_perimeters){
                 ConfigOptionFloatsOrPercents dynamic_overhang_speeds(
@@ -8186,7 +8181,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                          FloatOrPercent{m_config.get_abs_value("overhang_4_4_speed", ref_speed) * 100 / ref_speed, true}});
 
                 new_points = m_extrusion_quality_estimator.estimate_extrusion_quality(path, overhang_overlap_levels, dynamic_overhang_speeds,
-                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters, use_wall_support);
+                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters, measured_on);
         	}else{
                 ConfigOptionFloatsOrPercents dynamic_overhang_speeds(
                                                                      {FloatOrPercent{100, true},
@@ -8205,7 +8200,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                      FloatOrPercent{m_config.get_abs_value("bridge_speed") * 100 / ref_speed, true}});
 
                 new_points = m_extrusion_quality_estimator.estimate_extrusion_quality(path, overhang_overlap_levels, dynamic_overhang_speeds,
-                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters, use_wall_support);
+                                                                              ref_speed, speed, m_config.slowdown_for_curled_perimeters, measured_on);
             }
             variable_speed = std::any_of(new_points.begin(), new_points.end(),
                                          [speed](const ProcessedPoint &p) { return fabs(double(p.speed) - speed) > 1; }); // Ignore small speed variations (under 1mm/sec)

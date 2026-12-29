@@ -2571,7 +2571,6 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "overhang_2_4_speed"
             || opt_key == "overhang_3_4_speed"
             || opt_key == "overhang_4_4_speed"
-            || opt_key == "overhang_measured_on"
             || opt_key == "bridge_speed"
             || opt_key == "internal_bridge_speed"
             || opt_key == "outer_wall_speed"
@@ -2585,6 +2584,14 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "bed_mesh_max"
             || opt_key == "adaptive_bed_mesh_margin"
             || opt_key == "bed_mesh_probe_distance") {
+            invalidated |= m_print->invalidate_step(psGCodeExport);
+        } else if (opt_key == "overhang_measured_on") {
+            // Ginger: regions with the same value share their walls (Layer::is_perimeter_compatible), so with more than
+            // one region the walls may have to be split or joined again
+            if (this->num_printing_regions() > 1) {
+                steps.emplace_back(posPerimeters);
+                steps.emplace_back(posSupportMaterial);
+            }
             invalidated |= m_print->invalidate_step(psGCodeExport);
         } else if (
                opt_key == "flush_into_infill"

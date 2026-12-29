@@ -975,9 +975,12 @@ Aligned to OrcaSlicer PR **#11435** (Clipper2 multiline), **#11765**
   full-speed stretches is bridged (dense infill crossing under the wall; one unsupported sample
   slows two samples' worth of wall, since a segment takes the lower speed of its ends), unless the
   outline overhangs there; a full-speed patch under 3 widths between slowed stretches (a branch
-  meeting the wall below) is slowed, so the screw does not see a flow step per branch. Per object
-  layer the strictest value among its regions is used. The support area is built once per layer in
-  `prepare_for_new_layer` (the layer's beads offset by half their width, one union). The
+  meeting the wall below) is slowed, so the screw does not see a flow step per branch. Each
+  region (modifier, height range) uses its own value: regions with different values print separate
+  walls (`Layer::is_perimeter_compatible`), so a modifier cutting through a part adds walls along the
+  cut, as with a different wall speed. The support area is built once per layer and value, when the
+  first wall asks for it (`ExtrusionQualityEstimator::wall_support`: the beads of the layer below
+  offset by half their width, one union). The
   sparse-surface boundary is not the support edge: it lies on the lining axis, half a spacing inside
   the wall, so `lslices − sparse surfaces` would still call a 45° inward wall supported.
 
