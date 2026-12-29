@@ -216,8 +216,7 @@ enum GapFillTarget {
      gftEverywhere, gftTopBottom, gftNowhere
  };
 
-// Ginger: what the overhang of a wall is measured on. Ordered from the most to the least lenient: when the regions
-// of one layer disagree, the layer is measured with the highest value.
+// Ginger: what the overhang of a wall is measured on
 enum OverhangMeasuredOn {
     omoOutline,     // the slice outline of the layer below (Orca): a wall leaning into the part is never an overhang
     omoAllLines,    // the beads printed on the layer below, sparse infill included

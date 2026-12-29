@@ -103,6 +103,9 @@ static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perime
     // loops is an arrayref of ::Loop objects
     // turn each one into an ExtrusionLoop object
     ExtrusionEntityCollection   coll;
+    // Ginger: a loop can be dropped below, so the entities of coll do not match loops one to one.
+    std::vector<const PerimeterGeneratorLoop*> coll_loops;    // the loop of each ExtrusionLoop in coll
+    std::vector<const PerimeterGeneratorLoop*> dropped_loops; // not printed, but their children are
     
     // Detect steep overhangs
     bool overhangs_reverse = perimeter_generator.config->overhang_reverse &&
@@ -205,7 +208,10 @@ static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perime
 
             // Reapply the nearest point search for starting point.
             // We allow polyline reversal because Clipper may have randomly reversed polylines during clipping.
-            if(paths.empty()) continue;
+            if(paths.empty()) {
+                dropped_loops.emplace_back(&loop);
+                continue;
+            }
             chain_and_reorder_extrusion_paths(paths, &paths.front().first_point());
         } else {
             if (overhangs_reverse && perimeter_generator.layer_id > perimeter_generator.object_config->raft_layers) {
@@ -228,10 +234,13 @@ static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perime
             double plen = 0.;
             for (const ExtrusionPath &pp : paths)
                 plen += pp.length();
-            if (plen < 4. * double(paths.front().width) * double(scale_(1.)))
+            if (plen < 4. * double(paths.front().width) * double(scale_(1.))) {
+                dropped_loops.emplace_back(&loop);
                 continue;
+            }
         }
         coll.append(ExtrusionLoop(std::move(paths), loop_role));
+        coll_loops.emplace_back(&loop);
     }
     
     // Append thin walls to the nearest-neighbor search (only for first iteration)
@@ -246,7 +255,7 @@ static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perime
     ExtrusionEntityCollection out;
     for (const std::pair<size_t, bool> &idx : chain) {
 		assert(coll.entities[idx.first] != nullptr);
-        if (idx.first >= loops.size()) {
+        if (idx.first >= coll_loops.size()) {
             // This is a thin wall.
 			out.entities.reserve(out.entities.size() + 1);
             out.entities.emplace_back(coll.entities[idx.first]);
@@ -254,7 +263,7 @@ static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perime
             if (idx.second)
 				out.entities.back()->reverse();
         } else {
-            const PerimeterGeneratorLoop &loop = loops[idx.first];
+            const PerimeterGeneratorLoop &loop = *coll_loops[idx.first];
             assert(thin_walls.empty());
             ExtrusionEntityCollection children = traverse_loops(perimeter_generator, loop.children, thin_walls, steep_overhang_contour, steep_overhang_hole);
             out.entities.reserve(out.entities.size() + children.entities.size() + 1);
@@ -271,6 +280,10 @@ static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perime
                 out.append(std::move(children.entities));
             }
         }
+    }
+    for (const PerimeterGeneratorLoop *loop : dropped_loops) {
+        ExtrusionEntityCollection children = traverse_loops(perimeter_generator, loop->children, thin_walls, steep_overhang_contour, steep_overhang_hole);
+        out.append(std::move(children.entities));
     }
     return out;
 }

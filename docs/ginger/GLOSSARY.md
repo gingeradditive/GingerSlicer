@@ -500,8 +500,10 @@ Full rationale and implementation map in `docs/ginger/DFM.md`.
   non-connectable sparse it kept acting on the surfaces with no way to turn it off). Per surface:
   concentric rings kept closed and fused, line patterns enterable from either end, patches under 2.5
   widths dropped, closed paths emitted as loops. The internal solid follows Connect top surface
-  (with Internal solid as top surface it is a top anyway). Migration: both inherit `connect_infill`, so
-  existing projects slice identically. Connect infill now means the SPARSE only.
+  (with Internal solid as top surface it is a top anyway). Migration: files with the old
+  `single_path_mode` / `continuous_path_mode` get both from it. `connect_infill` alone does not switch them on:
+  a user preset stores only what differs from its parent, so there a missing key means "as the parent".
+  Connect infill now means the SPARSE only.
 
 - **Even rings only** (`concentric_even_beads`, Strength › Top/bottom shells, 2026-10-09, default off; the only
   GUI knob since 2026-10-23: `concentric_max_bead_width` 170 %, `concentric_min_hairpin_width` 55 %,
@@ -973,9 +975,12 @@ Aligned to OrcaSlicer PR **#11435** (Clipper2 multiline), **#11765**
   full-speed stretches is bridged (dense infill crossing under the wall; one unsupported sample
   slows two samples' worth of wall, since a segment takes the lower speed of its ends), unless the
   outline overhangs there; a full-speed patch under 3 widths between slowed stretches (a branch
-  meeting the wall below) is slowed, so the screw does not see a flow step per branch. Per object
-  layer the strictest value among its regions is used. The support area is built once per layer in
-  `prepare_for_new_layer` (the layer's beads offset by half their width, one union). The
+  meeting the wall below) is slowed, so the screw does not see a flow step per branch. Each
+  region (modifier, height range) uses its own value: regions with different values print separate
+  walls (`Layer::is_perimeter_compatible`), so a modifier cutting through a part adds walls along the
+  cut, as with a different wall speed. The support area is built once per layer and value, when the
+  first wall asks for it (`ExtrusionQualityEstimator::wall_support`: the beads of the layer below
+  offset by half their width, one union). The
   sparse-surface boundary is not the support edge: it lies on the lining axis, half a spacing inside
   the wall, so `lslices − sparse surfaces` would still call a 45° inward wall supported.
 

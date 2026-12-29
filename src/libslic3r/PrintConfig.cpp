@@ -7573,6 +7573,11 @@ void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
         const bool cp = config.opt_bool("continuous_path_mode");
         if (! config.has("connect_infill"))
             config.set_key_value("connect_infill", new ConfigOptionBool(cp));
+        // The mode also connected top, bottom and internal solid. Only here: without the mode in the file, a missing
+        // connect_top_surface / connect_bottom_surface is a user preset that keeps the value of its parent.
+        for (const char *key : { "connect_top_surface", "connect_bottom_surface" })
+            if (! config.has(key))
+                config.set_key_value(key, new ConfigOptionBool(config.opt_bool("connect_infill")));
         if (! config.has("solid_infill_as_top"))
             config.set_key_value("solid_infill_as_top", new ConfigOptionBool(cp));
         if (! config.has("route_infill"))
@@ -7581,12 +7586,6 @@ void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
             config.set_key_value("seam_position", new ConfigOptionEnum<SeamPosition>(spMinimumTravels));
         config.erase("continuous_path_mode");
     }
-    // Ginger (2026-10-02): connect_infill valeva anche per top, bottom e solido interno. Chi lo aveva acceso
-    // (o lo eredita dal modo, sopra) continua a connettere anche le superfici.
-    if (config.has("connect_infill") && ! config.has("connect_top_surface"))
-        config.set_key_value("connect_top_surface", new ConfigOptionBool(config.opt_bool("connect_infill")));
-    if (config.has("connect_infill") && ! config.has("connect_bottom_surface"))
-        config.set_key_value("connect_bottom_surface", new ConfigOptionBool(config.opt_bool("connect_infill")));
 
     if (config.has("wiping_volumes_matrix") && !config.has("wiping_volumes_use_custom_matrix")) {
         // This is apparently some pre-2.7.3 config, where the wiping_volumes_matrix was always used.

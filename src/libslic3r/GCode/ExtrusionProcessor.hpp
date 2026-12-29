@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <unordered_map>
 #include <utility>
@@ -295,10 +296,15 @@ class ExtrusionQualityEstimator
     std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<Linef>> next_layer_boundaries;
     std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<CurledLine>> prev_curled_extrusions;
     std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<CurledLine>> next_curled_extrusions;
-    // Ginger overhang_measured_on: the area printed on the layer below, what the walls are measured against (bridges
-    // keep the outline). Empty where the layer was prepared with omoOutline.
-    std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<Linef>> prev_wall_support;
-    std::unordered_map<const PrintObject *, AABBTreeLines::LinesDistancer<Linef>> next_wall_support;
+    // Ginger overhang_measured_on: the area printed below the current layer, what the walls are measured against
+    // (bridges keep the outline). The regions of a layer can ask for different values, whatever the regions of the
+    // layer below asked for: one area per value, built when the first wall needs it.
+    struct WallSupport
+    {
+        const Layer                                                           *layer = nullptr;   // the current layer
+        std::map<OverhangMeasuredOn, AABBTreeLines::LinesDistancer<Linef>>     areas;
+    };
+    std::unordered_map<const PrintObject *, WallSupport>                          wall_supports;
     const PrintObject                                                            *current_object;
 
     // Ginger: the beads of one extrusion entity as covered area, sparse infill only with count_sparse. Ironing adds no
@@ -341,6 +347,22 @@ class ExtrusionQualityEstimator
         for (const WallRibMerge &merge : layer.wall_ribs)
             polygons_append(covered, merge.corridors);
         return union_ex(covered);
+    }
+
+    // Ginger: the area the walls of the current layer are measured against. nullptr: measure against the outline
+    // (asked for, or nothing printed below).
+    const AABBTreeLines::LinesDistancer<Linef> *wall_support(OverhangMeasuredOn measured_on)
+    {
+        if (measured_on == omoOutline)
+            return nullptr;
+        WallSupport &support = wall_supports[current_object];
+        if (support.layer == nullptr || support.layer->lower_layer == nullptr)
+            return nullptr;
+        auto it = support.areas.find(measured_on);
+        if (it == support.areas.end())
+            it = support.areas.emplace(measured_on, AABBTreeLines::LinesDistancer<Linef>{to_unscaled_linesf(
+                     printed_wall_support(*support.layer->lower_layer, measured_on == omoAllLines))}).first;
+        return it->second.get_lines().empty() ? nullptr : &it->second;
     }
 
     // Ginger overhang_measured_on: a wall is sampled every WALL_SUPPORT_SAMPLE widths. The overhang is otherwise read
@@ -426,7 +448,7 @@ class ExtrusionQualityEstimator
 public:
     void set_current_object(const PrintObject *object) { current_object = object; }
 
-    void prepare_for_new_layer(const PrintObject * obj, const Layer *layer, OverhangMeasuredOn wall_support = omoOutline)
+    void prepare_for_new_layer(const PrintObject * obj, const Layer *layer)
     {
         if (layer == nullptr) return;
         const PrintObject *object = obj;
@@ -434,10 +456,7 @@ public:
         next_layer_boundaries[object] = AABBTreeLines::LinesDistancer<Linef>{to_unscaled_linesf(layer->lslices)};
         prev_curled_extrusions[object] = next_curled_extrusions[object];
         next_curled_extrusions[object] = AABBTreeLines::LinesDistancer<CurledLine>{layer->curled_lines};
-        prev_wall_support[object] = std::move(next_wall_support[object]);
-        next_wall_support[object] = wall_support == omoOutline ?
-            AABBTreeLines::LinesDistancer<Linef>{} :
-            AABBTreeLines::LinesDistancer<Linef>{to_unscaled_linesf(printed_wall_support(*layer, wall_support == omoAllLines))};
+        wall_supports[object] = WallSupport{layer, {}};
     }
 
     std::vector<ProcessedPoint> estimate_extrusion_quality(const ExtrusionPath                &path,
@@ -446,17 +465,13 @@ public:
                                                            float                               ext_perimeter_speed,
                                                            float                               original_speed,
                                                            bool								   slowdown_for_curled_edges,
-                                                           bool                                use_wall_support = false)
+                                                           OverhangMeasuredOn                  measured_on = omoOutline)
     {
-        // Ginger overhang_measured_on: a wall is measured against what the layer below printed (outline as fallback
-        // where that layer was not prepared for it)
-        const AABBTreeLines::LinesDistancer<Linef> *prev_support = &prev_layer_boundaries[current_object];
-        if (use_wall_support) {
-            auto it = prev_wall_support.find(current_object);
-            use_wall_support = it != prev_wall_support.end() && !it->second.get_lines().empty();
-            if (use_wall_support)
-                prev_support = &it->second;
-        }
+        // Ginger overhang_measured_on: a wall is measured against what the layer below printed
+        const AABBTreeLines::LinesDistancer<Linef> *prev_support = this->wall_support(measured_on);
+        const bool use_wall_support = prev_support != nullptr;
+        if (!use_wall_support)
+            prev_support = &prev_layer_boundaries[current_object];
         size_t                               speed_sections_count = std::min(overlaps.values.size(), speeds.values.size());
         std::vector<std::pair<float, float>> speed_sections;
         

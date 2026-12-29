@@ -105,8 +105,8 @@ static std::vector<ConcentricCenter> concentric_dot_centers(const std::vector<st
     std::vector<ConcentricCenter> out;
     for (const auto &[p, width] : maxima) {
         ConcentricCenter cc;
-        cc.c         = p.cast<double>();
-        cc.dot_width = width;
+        cc.c     = p.cast<double>();
+        cc.beads = { { p, width } };
         constexpr int n = 12;
         for (int k = 0; k < n; ++ k) {
             const double a = 2. * M_PI * k / n;
@@ -118,30 +118,33 @@ static std::vector<ConcentricCenter> concentric_dot_centers(const std::vector<st
 }
 
 // The centres of the ring search come first (a real blob outline): a local maximum inside one of their blobs or within one
-// bead of its centre is the same hole.
+// bead of its centre is the same hole, and that centre takes over its bead. Without the bead as a piece the ring around it
+// encloses nothing, so the ring search now finds the blob the bead used to fill.
 static void add_dot_centers(std::vector<ConcentricCenter> &centers, const std::vector<ConcentricCenter> &dots, coord_t spacing)
 {
     const size_t found = centers.size();
     for (const ConcentricCenter &d : dots) {
-        bool same = false;
-        for (size_t i = 0; i < found && ! same; ++ i)
-            same = (centers[i].c - d.c).norm() < double(spacing) || Polygon(centers[i].contour).contains(d.c.cast<coord_t>());
-        if (! same)
+        size_t same = found;
+        for (size_t i = 0; i < found && same == found; ++ i)
+            if ((centers[i].c - d.c).norm() < double(spacing) || Polygon(centers[i].contour).contains(d.c.cast<coord_t>()))
+                same = i;
+        if (same < found)
+            centers[same].beads.insert(centers[same].beads.end(), d.beads.begin(), d.beads.end());
+        else
             centers.push_back(d);
     }
 }
 
 // Arachne's single bead, as generateLocalMaximaSingleBeads makes it: six points on a circle of radius w/8, constant width.
-static ThickPolyline concentric_single_bead(const ConcentricCenter &cc)
+static ThickPolyline concentric_single_bead(const Point &p, coord_t width)
 {
     ThickPolyline tp;
-    const Point   p = cc.c.cast<coord_t>();
-    const coord_t r = cc.dot_width / 8;
+    const coord_t r = width / 8;
     for (coord_t segment = 0; segment < 6; ++ segment) {
         const float a = 2.0 * M_PI / 6 * segment;
         tp.points.emplace_back(p + Point(r * cos(a), r * sin(a)));
     }
-    tp.width.assign(2 * (tp.points.size() - 1), coordf_t(cc.dot_width));
+    tp.width.assign(2 * (tp.points.size() - 1), coordf_t(width));
     return tp;
 }
 
@@ -285,8 +288,8 @@ static void insert_center_hairpins(ThickPolylines &thick, size_t first, const st
             unplaced.push_back(&cc);
     }
     for (const ConcentricCenter *cc : unplaced)
-        if (cc->dot_width > 0)
-            thick.emplace_back(concentric_single_bead(*cc));
+        for (const auto &[p, width] : cc->beads)
+            thick.emplace_back(concentric_single_bead(p, width));
 }
 
 // Ginger (2026-10-07): la toppa ha un pezzo APERTO (il cordone di mezzo di un numero dispari di cordoni, sull'asse
